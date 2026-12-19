@@ -1,0 +1,25 @@
+name: iPadMirror
+options:
+  bundleIdPrefix: com.local.ipadmirror
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  iPadMirror:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: iPadMirror
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: iPadMirror
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.ipadmirror.client
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "2"
+        SUPPORTS_MACCATALYST: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: iPadMirror/Info.plist
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"

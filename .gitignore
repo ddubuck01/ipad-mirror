@@ -1,0 +1,8 @@
+host/build/
+build_ios/
+dist/
+*.ipa
+*.xcodeproj/
+.DS_Store
+*.log
+*.err

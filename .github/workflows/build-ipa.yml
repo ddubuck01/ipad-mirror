@@ -1,0 +1,53 @@
+name: Build iPadOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'ipad-app/**'
+      - '.github/workflows/build-ipa.yml'
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ipad-app
+        run: xcodegen generate
+
+      - name: Build unsigned iPadOS Release app
+        run: |
+          xcodebuild \
+            -project ipad-app/iPadMirror.xcodeproj \
+            -scheme iPadMirror \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build_ios \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package iPadMirror.ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -R build_ios/Build/Products/Release-iphoneos/iPadMirror.app dist/Payload/
+          (cd dist && zip -qry ../iPadMirror.ipa Payload)
+          ls -lh iPadMirror.ipa
+
+      - name: Upload iPadMirror.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPadMirror-ipa
+          path: iPadMirror.ipa
+          if-no-files-found: error
+          retention-days: 30
