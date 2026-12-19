@@ -4,6 +4,7 @@ import Darwin
 enum MirrorProtocol {
     static let streamMagic: UInt32 = 0x494D4952 // "IMIR"
     static let frameMagic: UInt32  = 0x46524D31 // "FRM1"
+    static let audioMagic: UInt32  = 0x41554431 // "AUD1"
     static let cmdIdrMagic: UInt32 = 0x49445231 // "IDR1"
     static let cmdMovMagic: UInt32 = 0x4D4F5631 // "MOV1"
     static let cmdBtnMagic: UInt32 = 0x42544E31 // "BTN1"
@@ -35,17 +36,31 @@ enum MirrorProtocol {
         }
     }
 
+    enum PacketKind {
+        case video
+        case audio
+    }
+
     struct FrameHeader {
+        let kind: PacketKind
         let flags: UInt32
         let timestampUs: UInt64
         let payloadSize: UInt32
 
-        var isKeyframe: Bool { (flags & 1) != 0 }
+        var isKeyframe: Bool { kind == .video && (flags & 1) != 0 }
+        var audioSampleRate: Int { Int(flags >> 8) }
+        var audioChannels: Int { Int(flags & 0xFF) }
 
         init?(data: Data) {
             guard data.count == MirrorProtocol.frameHeaderSize else { return nil }
             let magic = readBE32(data, offset: 0)
-            guard magic == MirrorProtocol.frameMagic else { return nil }
+            if magic == MirrorProtocol.frameMagic {
+                self.kind = .video
+            } else if magic == MirrorProtocol.audioMagic {
+                self.kind = .audio
+            } else {
+                return nil
+            }
             self.flags = readBE32(data, offset: 4)
             self.timestampUs = readBE64(data, offset: 8)
             self.payloadSize = readBE32(data, offset: 16)

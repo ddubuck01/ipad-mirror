@@ -5,6 +5,7 @@ import time
 
 STREAM_MAGIC = 0x494D4952  # "IMIR"
 FRAME_MAGIC  = 0x46524D31  # "FRM1"
+AUDIO_MAGIC  = 0x41554431  # "AUD1"
 CMD_IDR      = 0x49445231  # "IDR1"
 
 
@@ -57,18 +58,25 @@ def main() -> int:
     total_bytes = 0
     t0 = time.perf_counter()
 
-    for idx in range(target_frames):
-        if idx == 3:
+    video_frames = 0
+    audio_packets = 0
+    while video_frames < target_frames:
+        if video_frames == 3:
             # Verify on-demand IDR keyframe request works over control channel
             sock.sendall(struct.pack(">I", CMD_IDR))
             print("[VERIFY] Sent IDR1 keyframe request to host")
 
         fhdr = recv_exact(sock, 20)
         fmagic, flags, ts_us, payload_size = struct.unpack(">IIQI", fhdr)
-        assert fmagic == FRAME_MAGIC, f"Unexpected frame magic: {fmagic:#x}"
+        assert fmagic in (FRAME_MAGIC, AUDIO_MAGIC), f"Unexpected packet magic: {fmagic:#x}"
         payload = recv_exact(sock, payload_size)
         total_bytes += payload_size
 
+        if fmagic == AUDIO_MAGIC:
+            audio_packets += 1
+            continue
+
+        video_frames += 1
         nals = parse_annex_b_nal_types(payload)
         if 7 in nals:
             sps_seen = True
@@ -80,7 +88,7 @@ def main() -> int:
             p_count += 1
 
         is_kf = bool(flags & 1)
-        print(f"  Frame {idx+1:2d}: size={payload_size:7d} B | keyframe={str(is_kf):5s} | ts={ts_us:10d} us | NALs={nals}")
+        print(f"  Frame {video_frames:2d}: size={payload_size:7d} B | keyframe={str(is_kf):5s} | ts={ts_us:10d} us | NALs={nals}")
 
     elapsed = max(time.perf_counter() - t0, 1e-6)
     sock.close()

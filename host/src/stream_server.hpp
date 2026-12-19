@@ -32,6 +32,8 @@ public:
     void UpdateVideoParams(uint32_t width, uint32_t height, uint32_t fps, RECT monitorRect);
 
     void BroadcastFrame(const uint8_t* data, size_t size, uint64_t timestampUs, bool isKeyframe);
+    void BroadcastAudio(const uint8_t* pcm16Data, size_t size, uint32_t sampleRate,
+                        uint8_t channels, uint64_t timestampUs);
 
     bool HasClients() const;
     size_t GetClientCount() const;

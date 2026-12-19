@@ -15,6 +15,7 @@
 #include "nvenc_encoder.hpp"
 #include "protocol.hpp"
 #include "stream_server.hpp"
+#include "wasapi_audio.hpp"
 
 namespace {
 
@@ -39,6 +40,7 @@ struct Options {
     bool exposeLan = false;
     bool enableUsb = true;
     bool enableInput = true;
+    bool enableAudio = true;
     std::string bindIp;
     uint32_t maxSeconds = 0;
 };
@@ -57,6 +59,7 @@ void PrintUsage(const char* exe) {
         "  --lan                  Bind to 0.0.0.0 and enable UDP LAN discovery\n"
         "  --no-usb               Disable Apple usbmuxd USB auto-connect\n"
         "  --no-input             View-only mode (disable remote mouse/keyboard control)\n"
+        "  --no-audio             Disable WASAPI Loopback PC audio streaming\n"
         "  --discovery <port>     UDP LAN beacon port when --lan is set (default: 9877)\n"
         "  --duration <sec>       Auto-exit after N seconds (0 = unlimited)\n"
         "  --help                 Show this help\n",
@@ -98,6 +101,8 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             opt.enableUsb = false;
         } else if (arg == "--no-input") {
             opt.enableInput = false;
+        } else if (arg == "--no-audio") {
+            opt.enableAudio = false;
         } else if (arg == "--discovery") {
             uint32_t p = 0;
             if (!nextVal(p) || p > 65535) return false;
@@ -164,11 +169,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const uint64_t startUs = NowMicros();
+
+    mirror::WasapiAudioCapture audioCapture;
+    if (opt.enableAudio) {
+        audioCapture.Start([&](const uint8_t* pcm16, size_t bytes, uint32_t sampleRate, uint8_t channels) {
+            if (server.HasClients()) {
+                server.BroadcastAudio(pcm16, bytes, sampleRate, channels, NowMicros() - startUs);
+            }
+        });
+    }
+
     std::printf("[HOST] Ready. Waiting for iPad connection... (Press Ctrl+C to stop)\n");
     std::fflush(stdout);
 
     const uint64_t frameIntervalUs = 1'000'000ULL / opt.fps;
-    const uint64_t startUs = NowMicros();
     uint64_t lastStatsUs = startUs;
     uint64_t nextFrameDeadlineUs = startUs;
     uint64_t encodedFramesInSec = 0;
@@ -258,6 +273,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[HOST] Shutting down cleanly...\n");
+    audioCapture.Stop();
     server.Stop();
     encoder.Shutdown();
     timeEndPeriod(1);

@@ -496,6 +496,47 @@ void StreamServer::BroadcastFrame(const uint8_t* data, size_t size, uint64_t tim
     clientCount_.store(clients_.size());
 }
 
+void StreamServer::BroadcastAudio(const uint8_t* pcm16Data, size_t size, uint32_t sampleRate,
+                                  uint8_t channels, uint64_t timestampUs) {
+    if (!pcm16Data || size == 0 || clientCount_.load() == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(clientsMutex_);
+    if (clients_.empty()) {
+        return;
+    }
+
+    AudioHeader ahdr{};
+    ahdr.sampleRate = sampleRate;
+    ahdr.channels = channels;
+    ahdr.timestampUs = timestampUs;
+    ahdr.payloadSize = static_cast<uint32_t>(size);
+
+    uint8_t rawHdr[20]{};
+    ahdr.Serialize(rawHdr);
+
+    for (auto it = clients_.begin(); it != clients_.end();) {
+        // Wait until client has locked onto its first video IDR frame before streaming audio
+        if (it->waitingForKeyframe) {
+            ++it;
+            continue;
+        }
+
+        bool ok = SendAll(it->sock, rawHdr, sizeof(rawHdr)) && SendAll(it->sock, pcm16Data, size);
+        if (!ok) {
+            std::printf("[%s] Client disconnected: %s\n",
+                        it->usbDeviceId != 0 ? "USB" : "NET", it->remoteAddr.c_str());
+            std::fflush(stdout);
+            closesocket(it->sock);
+            it = clients_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    clientCount_.store(clients_.size());
+}
+
 bool StreamServer::HasClients() const {
     return clientCount_.load() > 0;
 }

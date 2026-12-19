@@ -9,7 +9,8 @@ constexpr uint16_t kDefaultStreamPort = 9876;
 constexpr uint16_t kDefaultDiscoveryPort = 9877;
 
 constexpr uint32_t kStreamMagic = 0x494D4952; // "IMIR"
-constexpr uint32_t kFrameMagic  = 0x46524D31; // "FRM1"
+constexpr uint32_t kFrameMagic  = 0x46524D31; // "FRM1" (H.264 Annex-B video frame)
+constexpr uint32_t kAudioMagic  = 0x41554431; // "AUD1" (16-bit LE interleaved PCM audio)
 
 // Client -> Host control/input commands
 constexpr uint32_t kCmdIdrMagic = 0x49445231; // "IDR1" (4 bytes total)
@@ -82,6 +83,22 @@ struct FrameHeader {
 
     void Serialize(uint8_t out[20]) const {
         WriteBE32(out + 0, kFrameMagic);
+        WriteBE32(out + 4, flags);
+        WriteBE64(out + 8, timestampUs);
+        WriteBE32(out + 16, payloadSize);
+    }
+};
+
+// 20-byte audio packet header preceding 16-bit LE interleaved PCM payload
+struct AudioHeader {
+    uint32_t sampleRate = 48000;
+    uint8_t channels = 2;
+    uint64_t timestampUs = 0;
+    uint32_t payloadSize = 0;
+
+    void Serialize(uint8_t out[20]) const {
+        const uint32_t flags = (sampleRate << 8) | static_cast<uint32_t>(channels);
+        WriteBE32(out + 0, kAudioMagic);
         WriteBE32(out + 4, flags);
         WriteBE64(out + 8, timestampUs);
         WriteBE32(out + 16, payloadSize);

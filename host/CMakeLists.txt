@@ -12,6 +12,7 @@ add_executable(ipad_mirror_host
     src/stream_server.cpp
     src/usbmux_client.cpp
     src/input_injector.cpp
+    src/wasapi_audio.cpp
 )
 
 target_include_directories(ipad_mirror_host PRIVATE
@@ -39,4 +40,6 @@ target_link_libraries(ipad_mirror_host PRIVATE
     ws2_32
     winmm
     iphlpapi
+    ole32
+    uuid
 )

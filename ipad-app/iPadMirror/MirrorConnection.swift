@@ -18,6 +18,7 @@ private struct StreamError: Error {
 /// and outgoing LAN/Wi-Fi TCP connections (NWConnection).
 private final class StreamClientEngine {
     let decoder = H264StreamDecoder()
+    let audioPlayer = AudioStreamPlayer()
 
     var onStateChange: ((ConnectionState) -> Void)?
     var onStreamHeader: ((Int, Int, Int) -> Void)?
@@ -136,6 +137,10 @@ private final class StreamClientEngine {
         sendControl(MirrorProtocol.requestIdrPacket)
     }
 
+    func setAudioMuted(_ muted: Bool) {
+        audioPlayer.setMuted(muted)
+    }
+
     func sendControl(_ data: Data) {
         netQueue.async { [weak self] in
             guard let conn = self?.connection else { return }
@@ -190,6 +195,7 @@ private final class StreamClientEngine {
         framesInWindow = 0
         bytesInWindow = 0
         decoder.reset()
+        audioPlayer.stop()
         if emitDisconnected {
             notifyState(.disconnected)
             notifyStats(fps: 0, mbps: 0)
@@ -204,6 +210,7 @@ private final class StreamClientEngine {
         connection = nil
         framesInWindow = 0
         bytesInWindow = 0
+        audioPlayer.stop()
         notifyState(.failed(message))
         notifyStats(fps: 0, mbps: 0)
     }
@@ -272,13 +279,22 @@ private final class StreamClientEngine {
             case .failure(let err):
                 self.failLocked(err.message)
             case .success(let payload):
-                self.framesInWindow += 1
                 self.bytesInWindow += payload.count
-                self.decoder.decodeAnnexBFrame(
-                    payload,
-                    timestampUs: header.timestampUs,
-                    isKeyframe: header.isKeyframe
-                )
+                switch header.kind {
+                case .video:
+                    self.framesInWindow += 1
+                    self.decoder.decodeAnnexBFrame(
+                        payload,
+                        timestampUs: header.timestampUs,
+                        isKeyframe: header.isKeyframe
+                    )
+                case .audio:
+                    self.audioPlayer.enqueuePCM16(
+                        payload,
+                        sampleRate: header.audioSampleRate,
+                        channels: header.audioChannels
+                    )
+                }
                 self.readNextFrameHeaderLocked(conn: conn)
             }
         }
@@ -334,6 +350,7 @@ final class MirrorConnection: ObservableObject {
     @Published private(set) var targetFps: Int = 0
     @Published private(set) var currentFps: Double = 0
     @Published private(set) var bitrateMbps: Double = 0
+    @Published private(set) var isAudioMuted: Bool = false
 
     private let engine = StreamClientEngine()
 
@@ -382,6 +399,11 @@ final class MirrorConnection: ObservableObject {
 
     func requestKeyframe() {
         engine.requestKeyframe()
+    }
+
+    func toggleAudioMute() {
+        isAudioMuted.toggle()
+        engine.setAudioMuted(isAudioMuted)
     }
 
     func sendMouseMove(normX: UInt16, normY: UInt16) {

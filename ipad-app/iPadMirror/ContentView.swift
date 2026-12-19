@@ -210,6 +210,15 @@ struct ContentView: View {
                         Spacer()
 
                         Button {
+                            connection.toggleAudioMute()
+                        } label: {
+                            Image(systemName: connection.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(connection.isAudioMuted ? .gray : .white)
+
+                        Button {
                             inputEnabled.toggle()
                         } label: {
                             Label(inputEnabled ? "제어 ON" : "보기 전용",
