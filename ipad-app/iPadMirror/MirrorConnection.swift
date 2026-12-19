@@ -9,6 +9,10 @@ enum ConnectionState: Equatable {
     case failed(String)
 }
 
+private struct StreamError: Error {
+    let message: String
+}
+
 /// Dedicated background network & decode engine (strictly serialized on `netQueue`).
 /// Supports both direct USB incoming tunnels (via Apple usbmuxd -> NWListener)
 /// and outgoing LAN/Wi-Fi TCP connections (NWConnection).
@@ -220,8 +224,8 @@ private final class StreamClientEngine {
         receiveExactLocked(conn: conn, length: MirrorProtocol.streamHeaderSize) { [weak self] result in
             guard let self, self.connection === conn else { return }
             switch result {
-            case .failure(let msg):
-                self.failLocked(msg)
+            case .failure(let err):
+                self.failLocked(err.message)
             case .success(let data):
                 guard let header = MirrorProtocol.StreamHeader(data: data) else {
                     self.failLocked("잘못된 스트림 헤더입니다.")
@@ -243,8 +247,8 @@ private final class StreamClientEngine {
         receiveExactLocked(conn: conn, length: MirrorProtocol.frameHeaderSize) { [weak self] result in
             guard let self, self.connection === conn else { return }
             switch result {
-            case .failure(let msg):
-                self.failLocked(msg)
+            case .failure(let err):
+                self.failLocked(err.message)
             case .success(let data):
                 guard let frameHeader = MirrorProtocol.FrameHeader(data: data),
                       frameHeader.payloadSize > 0,
@@ -261,8 +265,8 @@ private final class StreamClientEngine {
         receiveExactLocked(conn: conn, length: Int(header.payloadSize)) { [weak self] result in
             guard let self, self.connection === conn else { return }
             switch result {
-            case .failure(let msg):
-                self.failLocked(msg)
+            case .failure(let err):
+                self.failLocked(err.message)
             case .success(let payload):
                 self.framesInWindow += 1
                 self.bytesInWindow += payload.count
@@ -279,11 +283,11 @@ private final class StreamClientEngine {
     private func receiveExactLocked(
         conn: NWConnection,
         length: Int,
-        completion: @escaping (Result<Data, String>) -> Void
+        completion: @escaping (Result<Data, StreamError>) -> Void
     ) {
         conn.receive(minimumIncompleteLength: length, maximumLength: length) { data, _, isComplete, error in
             if let error {
-                completion(.failure("수신 오류: \(error.localizedDescription)"))
+                completion(.failure(StreamError(message: "수신 오류: \(error.localizedDescription)")))
                 return
             }
             if let data, data.count == length {
@@ -291,10 +295,10 @@ private final class StreamClientEngine {
                 return
             }
             if isComplete {
-                completion(.failure("호스트 연결이 종료되었습니다."))
+                completion(.failure(StreamError(message: "호스트 연결이 종료되었습니다.")))
                 return
             }
-            completion(.failure("예상치 못한 스트림 종료"))
+            completion(.failure(StreamError(message: "예상치 못한 스트림 종료")))
         }
     }
 
