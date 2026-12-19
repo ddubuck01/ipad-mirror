@@ -133,9 +133,13 @@ private final class StreamClientEngine {
     }
 
     func requestKeyframe() {
+        sendControl(MirrorProtocol.requestIdrPacket)
+    }
+
+    func sendControl(_ data: Data) {
         netQueue.async { [weak self] in
             guard let conn = self?.connection else { return }
-            conn.send(content: MirrorProtocol.requestIdrPacket, completion: .contentProcessed { _ in })
+            conn.send(content: data, completion: .contentProcessed { _ in })
         }
     }
 
@@ -378,5 +382,32 @@ final class MirrorConnection: ObservableObject {
 
     func requestKeyframe() {
         engine.requestKeyframe()
+    }
+
+    func sendMouseMove(normX: UInt16, normY: UInt16) {
+        engine.sendControl(MirrorProtocol.mouseMovePacket(normX: normX, normY: normY))
+    }
+
+    func sendMouseButton(button: UInt8, isDown: Bool) {
+        engine.sendControl(MirrorProtocol.mouseButtonPacket(button: button, isDown: isDown))
+    }
+
+    func sendMouseWheel(deltaX: Int16, deltaY: Int16) {
+        engine.sendControl(MirrorProtocol.mouseWheelPacket(deltaX: deltaX, deltaY: deltaY))
+    }
+
+    func sendKeyEvent(vkCode: UInt16, isDown: Bool) {
+        engine.sendControl(MirrorProtocol.keyEventPacket(vkCode: vkCode, isDown: isDown))
+    }
+
+    func sendText(_ text: String) {
+        for unit in text.utf16 {
+            if unit == 10 || unit == 13 {
+                sendKeyEvent(vkCode: 0x0D, isDown: true)
+                sendKeyEvent(vkCode: 0x0D, isDown: false)
+            } else {
+                engine.sendControl(MirrorProtocol.unicodeCharPacket(utf16: unit))
+            }
+        }
     }
 }

@@ -10,7 +10,14 @@ constexpr uint16_t kDefaultDiscoveryPort = 9877;
 
 constexpr uint32_t kStreamMagic = 0x494D4952; // "IMIR"
 constexpr uint32_t kFrameMagic  = 0x46524D31; // "FRM1"
-constexpr uint32_t kCmdIdrMagic = 0x49445231; // "IDR1"
+
+// Client -> Host control/input commands
+constexpr uint32_t kCmdIdrMagic = 0x49445231; // "IDR1" (4 bytes total)
+constexpr uint32_t kCmdMovMagic = 0x4D4F5631; // "MOV1" (8 bytes: magic + u16 normX + u16 normY)
+constexpr uint32_t kCmdBtnMagic = 0x42544E31; // "BTN1" (8 bytes: magic + u8 btn + u8 down + u16 pad)
+constexpr uint32_t kCmdWhlMagic = 0x57484C31; // "WHL1" (8 bytes: magic + i16 dx + i16 dy)
+constexpr uint32_t kCmdKeyMagic = 0x4B455931; // "KEY1" (8 bytes: magic + u16 vk + u8 down + u8 flags)
+constexpr uint32_t kCmdTxtMagic = 0x54585431; // "TXT1" (8 bytes: magic + u16 utf16 + u16 pad)
 
 constexpr uint16_t kProtocolVersion = 1;
 constexpr uint16_t kCodecH264AnnexB = 1;
@@ -38,6 +45,10 @@ inline void WriteBE64(uint8_t* dst, uint64_t v) {
     dst[5] = static_cast<uint8_t>((v >> 16) & 0xFF);
     dst[6] = static_cast<uint8_t>((v >> 8) & 0xFF);
     dst[7] = static_cast<uint8_t>(v & 0xFF);
+}
+
+inline uint16_t ReadBE16(const uint8_t* src) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(src[0]) << 8) | src[1]);
 }
 
 inline uint32_t ReadBE32(const uint8_t* src) {

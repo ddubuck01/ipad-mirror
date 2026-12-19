@@ -11,6 +11,7 @@ add_executable(ipad_mirror_host
     src/nvenc_encoder.cpp
     src/stream_server.cpp
     src/usbmux_client.cpp
+    src/input_injector.cpp
 )
 
 target_include_directories(ipad_mirror_host PRIVATE
@@ -37,4 +38,5 @@ target_link_libraries(ipad_mirror_host PRIVATE
     dxgi
     ws2_32
     winmm
+    iphlpapi
 )

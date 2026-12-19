@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "input_injector.hpp"
 
 namespace mirror {
 
@@ -19,46 +20,53 @@ public:
     StreamServer(const StreamServer&) = delete;
     StreamServer& operator=(const StreamServer&) = delete;
 
+    // bindIp: optional explicit IPv4 to bind (e.g. Tailscale 100.x.x.x).
+    // When exposeLan=false and bindIp is empty: safely binds ONLY to 127.0.0.1 + any active
+    // Tailscale (100.64.0.0/10) interface, never exposing the public modem IP!
     bool Start(uint16_t streamPort, uint16_t discoveryPort,
-               bool exposeLan, bool enableUsb,
+               bool exposeLan, bool enableUsb, bool enableInput,
+               const std::string& bindIp,
+               RECT monitorRect,
                uint32_t width, uint32_t height, uint32_t fps);
 
-    // Updates stream metadata if desktop resolution changes (reconnects clients cleanly).
-    void UpdateVideoParams(uint32_t width, uint32_t height, uint32_t fps);
+    void UpdateVideoParams(uint32_t width, uint32_t height, uint32_t fps, RECT monitorRect);
 
-    // Broadcasts one encoded H.264 Annex-B frame to all connected iPad clients.
     void BroadcastFrame(const uint8_t* data, size_t size, uint64_t timestampUs, bool isKeyframe);
 
-    // Returns true if any client is currently connected.
     bool HasClients() const;
     size_t GetClientCount() const;
-
-    // Atomically consumes a pending IDR keyframe request (from new client connect or IDR1 command).
     bool ConsumeIdrRequest();
 
     void Stop();
 
     static std::vector<std::string> GetLocalIPv4Addresses();
+    static std::vector<std::string> GetTailscaleIPv4Addresses();
 
 private:
     struct Client {
         SOCKET sock = INVALID_SOCKET;
         std::string remoteAddr;
-        uint32_t usbDeviceId = 0; // Non-zero when connected via Apple usbmuxd USB tunnel
+        uint32_t usbDeviceId = 0;
         bool waitingForKeyframe = true;
     };
 
+    bool AddListener(const std::string& ipStr);
     void AcceptLoop();
     void DiscoveryLoop();
     void UsbAutoConnectLoop();
+    void InputPollLoop();
     bool RegisterClientSocket(SOCKET clientSock, const std::string& label, uint32_t usbDeviceId);
-    void PollClientCommandsLocked();
+    void DrainClientInputLocked(Client& client);
     static bool SendAll(SOCKET sock, const uint8_t* data, size_t len);
+    static bool RecvExact(SOCKET sock, uint8_t* dst, size_t len);
 
     bool wsaInitialized_ = false;
-    SOCKET listenSock_ = INVALID_SOCKET;
+    std::vector<SOCKET> listenSocks_;
     uint16_t streamPort_ = 9876;
     uint16_t discoveryPort_ = 9877;
+    bool enableInput_ = true;
+
+    InputInjector inputInjector_;
 
     std::atomic<uint32_t> width_{0};
     std::atomic<uint32_t> height_{0};
@@ -71,6 +79,7 @@ private:
     std::thread acceptThread_;
     std::thread discoveryThread_;
     std::thread usbThread_;
+    std::thread inputThread_;
 
     mutable std::mutex clientsMutex_;
     std::vector<Client> clients_;

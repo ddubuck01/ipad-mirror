@@ -31,24 +31,32 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
 struct Options {
     uint32_t monitor = 0;
     uint32_t fps = 60;
-    uint32_t bitrateMbps = 20;
+    uint32_t bitrateMbps = 12;
+    uint32_t width = 0;  // 0 = native monitor width; e.g. 1920 for GPU zero-copy downscale
+    uint32_t height = 0; // 0 = native monitor height; e.g. 1080 for GPU zero-copy downscale
     uint16_t port = mirror::kDefaultStreamPort;
     uint16_t discoveryPort = mirror::kDefaultDiscoveryPort;
-    bool exposeLan = false; // Default false: USB + localhost only (safe on public/modem IP)
-    bool enableUsb = true;  // Default true: auto-connect to USB iPad via Apple usbmuxd
-    uint32_t maxSeconds = 0; // Optional self-test timeout (0 = run forever)
+    bool exposeLan = false;
+    bool enableUsb = true;
+    bool enableInput = true;
+    std::string bindIp;
+    uint32_t maxSeconds = 0;
 };
 
 void PrintUsage(const char* exe) {
     std::printf(
-        "iPad Mirror Host (DXGI Desktop Duplication + NVENC Zero-Copy H.264)\n"
+        "iPad Mirror Host (DXGI + NVENC Zero-Copy H.264 + Remote Input + Tailscale/USB)\n"
         "Usage: %s [options]\n"
         "  --monitor <idx>        Monitor index to capture (default: 0)\n"
+        "  --width <px>           GPU zero-copy output width, 0 = native (e.g. 1920)\n"
+        "  --height <px>          GPU zero-copy output height, 0 = native (e.g. 1080)\n"
         "  --fps <n>              Target FPS (default: 60)\n"
-        "  --bitrate <mbps>       Target CBR bitrate in Mbps (default: 20)\n"
+        "  --bitrate <mbps>       Target CBR bitrate in Mbps (default: 12)\n"
         "  --port <port>          Stream port (default: 9876)\n"
-        "  --lan                  Also allow Wi-Fi/LAN connections (binds 0.0.0.0)\n"
+        "  --bind <ip>            Bind to a specific IPv4 (default: 127.0.0.1 + Tailscale 100.x.x.x)\n"
+        "  --lan                  Bind to 0.0.0.0 and enable UDP LAN discovery\n"
         "  --no-usb               Disable Apple usbmuxd USB auto-connect\n"
+        "  --no-input             View-only mode (disable remote mouse/keyboard control)\n"
         "  --discovery <port>     UDP LAN beacon port when --lan is set (default: 9877)\n"
         "  --duration <sec>       Auto-exit after N seconds (0 = unlimited)\n"
         "  --help                 Show this help\n",
@@ -69,6 +77,10 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             return false;
         } else if (arg == "--monitor") {
             if (!nextVal(opt.monitor)) return false;
+        } else if (arg == "--width") {
+            if (!nextVal(opt.width)) return false;
+        } else if (arg == "--height") {
+            if (!nextVal(opt.height)) return false;
         } else if (arg == "--fps") {
             if (!nextVal(opt.fps) || opt.fps == 0 || opt.fps > 240) return false;
         } else if (arg == "--bitrate") {
@@ -77,10 +89,15 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             uint32_t p = 0;
             if (!nextVal(p) || p == 0 || p > 65535) return false;
             opt.port = static_cast<uint16_t>(p);
+        } else if (arg == "--bind") {
+            if (i + 1 >= argc) return false;
+            opt.bindIp = argv[++i];
         } else if (arg == "--lan") {
             opt.exposeLan = true;
         } else if (arg == "--no-usb") {
             opt.enableUsb = false;
+        } else if (arg == "--no-input") {
+            opt.enableInput = false;
         } else if (arg == "--discovery") {
             uint32_t p = 0;
             if (!nextVal(p) || p > 65535) return false;
@@ -110,16 +127,15 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Request 1ms Windows timer resolution for accurate frame pacing
     timeBeginPeriod(1);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
-    std::printf("============================================================\n");
-    std::printf(" iPad Mirror Host - C++20 DXGI + NVENC Zero-Copy H.264\n");
-    std::printf("============================================================\n");
+    std::printf("===================================================================\n");
+    std::printf(" iPad Mirror Host - DXGI + NVENC Zero-Copy + Tailscale/USB + Input\n");
+    std::printf("===================================================================\n");
 
     mirror::DxgiCapture capture;
-    if (!capture.Initialize(opt.monitor)) {
+    if (!capture.Initialize(opt.monitor, opt.width, opt.height)) {
         std::fprintf(stderr, "[FATAL] Failed to initialize DXGI Desktop Duplication.\n");
         timeEndPeriod(1);
         return 1;
@@ -140,9 +156,10 @@ int main(int argc, char** argv) {
     }
 
     mirror::StreamServer server;
-    if (!server.Start(opt.port, opt.discoveryPort, opt.exposeLan, opt.enableUsb,
+    if (!server.Start(opt.port, opt.discoveryPort, opt.exposeLan, opt.enableUsb, opt.enableInput,
+                      opt.bindIp, capture.GetMonitorRect(),
                       encCfg.width, encCfg.height, encCfg.fps)) {
-        std::fprintf(stderr, "[FATAL] Failed to start TCP stream server.\n");
+        std::fprintf(stderr, "[FATAL] Failed to start stream server.\n");
         timeEndPeriod(1);
         return 1;
     }
@@ -167,7 +184,6 @@ int main(int argc, char** argv) {
             break;
         }
 
-        // Wait up to one frame interval for a new desktop frame
         uint32_t waitMs = static_cast<uint32_t>(frameIntervalUs / 1000ULL);
         if (waitMs < 1) waitMs = 1;
 
@@ -183,14 +199,13 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "[FATAL] NVENC reinit failed after resolution change.\n");
                         break;
                     }
-                    server.UpdateVideoParams(encCfg.width, encCfg.height, encCfg.fps);
+                    server.UpdateVideoParams(encCfg.width, encCfg.height, encCfg.fps, capture.GetMonitorRect());
                 }
             }
             continue;
         }
 
         if (!server.HasClients()) {
-            // Keep gpuTexture_ warm when desktop updates, but skip NVENC encoding while idle.
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
@@ -214,7 +229,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Frame pacing
         nextFrameDeadlineUs += frameIntervalUs;
         const uint64_t afterUs = NowMicros();
         if (nextFrameDeadlineUs > afterUs) {

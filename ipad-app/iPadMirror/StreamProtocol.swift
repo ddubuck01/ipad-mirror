@@ -5,6 +5,11 @@ enum MirrorProtocol {
     static let streamMagic: UInt32 = 0x494D4952 // "IMIR"
     static let frameMagic: UInt32  = 0x46524D31 // "FRM1"
     static let cmdIdrMagic: UInt32 = 0x49445231 // "IDR1"
+    static let cmdMovMagic: UInt32 = 0x4D4F5631 // "MOV1"
+    static let cmdBtnMagic: UInt32 = 0x42544E31 // "BTN1"
+    static let cmdWhlMagic: UInt32 = 0x57484C31 // "WHL1"
+    static let cmdKeyMagic: UInt32 = 0x4B455931 // "KEY1"
+    static let cmdTxtMagic: UInt32 = 0x54585431 // "TXT1"
     static let defaultPort: UInt16 = 9876
     static let discoveryPort: UInt16 = 9877
 
@@ -50,6 +55,60 @@ enum MirrorProtocol {
     static var requestIdrPacket: Data {
         var val = cmdIdrMagic.bigEndian
         return Data(bytes: &val, count: 4)
+    }
+
+    static func mouseMovePacket(normX: UInt16, normY: UInt16) -> Data {
+        var data = Data(capacity: 8)
+        appendBE32(&data, cmdMovMagic)
+        appendBE16(&data, normX)
+        appendBE16(&data, normY)
+        return data
+    }
+
+    static func mouseButtonPacket(button: UInt8, isDown: Bool) -> Data {
+        var data = Data(capacity: 8)
+        appendBE32(&data, cmdBtnMagic)
+        data.append(button)
+        data.append(isDown ? 1 : 0)
+        data.append(0)
+        data.append(0)
+        return data
+    }
+
+    static func mouseWheelPacket(deltaX: Int16, deltaY: Int16) -> Data {
+        var data = Data(capacity: 8)
+        appendBE32(&data, cmdWhlMagic)
+        appendBE16(&data, UInt16(bitPattern: deltaX))
+        appendBE16(&data, UInt16(bitPattern: deltaY))
+        return data
+    }
+
+    static func keyEventPacket(vkCode: UInt16, isDown: Bool) -> Data {
+        var data = Data(capacity: 8)
+        appendBE32(&data, cmdKeyMagic)
+        appendBE16(&data, vkCode)
+        data.append(isDown ? 1 : 0)
+        data.append(0)
+        return data
+    }
+
+    static func unicodeCharPacket(utf16: UInt16) -> Data {
+        var data = Data(capacity: 8)
+        appendBE32(&data, cmdTxtMagic)
+        appendBE16(&data, utf16)
+        data.append(0)
+        data.append(0)
+        return data
+    }
+
+    private static func appendBE16(_ data: inout Data, _ value: UInt16) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendBE32(_ data: inout Data, _ value: UInt32) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
     }
 
     static func readBE16(_ data: Data, offset: Int) -> UInt16 {

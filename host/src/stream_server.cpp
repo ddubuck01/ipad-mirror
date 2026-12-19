@@ -2,11 +2,23 @@
 #include "protocol.hpp"
 #include "usbmux_client.hpp"
 
+#include <iphlpapi.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 
 namespace mirror {
+
+namespace {
+
+bool IsTailscaleCgnatIPv4(const in_addr& addr) {
+    // Tailscale uses 100.64.0.0/10 (RFC 6598): first octet 100, second octet 64..127
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&addr);
+    return (b[0] == 100) && ((b[1] & 0xC0) == 64);
+}
+
+} // namespace
 
 StreamServer::~StreamServer() {
     Stop();
@@ -14,36 +26,97 @@ StreamServer::~StreamServer() {
 
 std::vector<std::string> StreamServer::GetLocalIPv4Addresses() {
     std::vector<std::string> results;
-    char hostBuf[256]{};
-    if (gethostname(hostBuf, sizeof(hostBuf) - 1) != 0) {
+    ULONG bufLen = 16 * 1024;
+    std::vector<uint8_t> buffer(bufLen);
+
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                     nullptr, addrs, &bufLen);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(bufLen);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                   nullptr, addrs, &bufLen);
+    }
+    if (ret != NO_ERROR) {
         return results;
     }
 
-    addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-
-    addrinfo* res = nullptr;
-    if (getaddrinfo(hostBuf, nullptr, &hints, &res) != 0 || !res) {
-        return results;
-    }
-
-    for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
-        auto* addr = reinterpret_cast<sockaddr_in*>(p->ai_addr);
-        char ipStr[INET_ADDRSTRLEN]{};
-        if (inet_ntop(AF_INET, &addr->sin_addr, ipStr, sizeof(ipStr))) {
-            std::string ip(ipStr);
-            if (ip != "127.0.0.1") {
-                results.push_back(ip);
+    for (auto* adapter = addrs; adapter != nullptr; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+        for (auto* uni = adapter->FirstUnicastAddress; uni != nullptr; uni = uni->Next) {
+            if (!uni->Address.lpSockaddr || uni->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            auto* sin = reinterpret_cast<sockaddr_in*>(uni->Address.lpSockaddr);
+            char ipStr[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &sin->sin_addr, ipStr, sizeof(ipStr))) {
+                std::string ip(ipStr);
+                if (ip != "127.0.0.1" && ip.rfind("169.254.", 0) != 0) {
+                    if (std::find(results.begin(), results.end(), ip) == results.end()) {
+                        results.push_back(ip);
+                    }
+                }
             }
         }
     }
-    freeaddrinfo(res);
     return results;
 }
 
+std::vector<std::string> StreamServer::GetTailscaleIPv4Addresses() {
+    std::vector<std::string> results;
+    for (const auto& ip : GetLocalIPv4Addresses()) {
+        in_addr addr{};
+        if (inet_pton(AF_INET, ip.c_str(), &addr) == 1 && IsTailscaleCgnatIPv4(addr)) {
+            results.push_back(ip);
+        }
+    }
+    return results;
+}
+
+bool StreamServer::AddListener(const std::string& ipStr) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        std::fprintf(stderr, "[NET] socket() failed: %d\n", WSAGetLastError());
+        return false;
+    }
+
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(streamPort_);
+    if (ipStr == "0.0.0.0") {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else if (inet_pton(AF_INET, ipStr.c_str(), &addr.sin_addr) != 1) {
+        std::fprintf(stderr, "[NET] Invalid bind IP: %s\n", ipStr.c_str());
+        closesocket(s);
+        return false;
+    }
+
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        std::fprintf(stderr, "[NET] bind(%s:%u) failed: %d\n", ipStr.c_str(), streamPort_, WSAGetLastError());
+        closesocket(s);
+        return false;
+    }
+
+    if (listen(s, 4) == SOCKET_ERROR) {
+        std::fprintf(stderr, "[NET] listen(%s:%u) failed: %d\n", ipStr.c_str(), streamPort_, WSAGetLastError());
+        closesocket(s);
+        return false;
+    }
+
+    listenSocks_.push_back(s);
+    return true;
+}
+
 bool StreamServer::Start(uint16_t streamPort, uint16_t discoveryPort,
-                         bool exposeLan, bool enableUsb,
+                         bool exposeLan, bool enableUsb, bool enableInput,
+                         const std::string& bindIp,
+                         RECT monitorRect,
                          uint32_t width, uint32_t height, uint32_t fps) {
     Stop();
 
@@ -56,6 +129,8 @@ bool StreamServer::Start(uint16_t streamPort, uint16_t discoveryPort,
 
     streamPort_ = streamPort;
     discoveryPort_ = discoveryPort;
+    enableInput_ = enableInput;
+    inputInjector_.SetMonitorRect(monitorRect);
     width_.store(width);
     height_.store(height);
     fps_.store(fps);
@@ -67,67 +142,62 @@ bool StreamServer::Start(uint16_t streamPort, uint16_t discoveryPort,
         hostname_ = "Windows-PC";
     }
 
-    listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listenSock_ == INVALID_SOCKET) {
-        std::fprintf(stderr, "[NET] socket() failed: %d\n", WSAGetLastError());
-        Stop();
-        return false;
-    }
-
-    int reuse = 1;
-    setsockopt(listenSock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(streamPort_);
-    if (exposeLan) {
-        addr.sin_addr.s_addr = INADDR_ANY;
+    if (!bindIp.empty()) {
+        if (!AddListener(bindIp)) {
+            Stop();
+            return false;
+        }
+        std::printf("[NET] Listening on explicit bind IP %s:%u\n", bindIp.c_str(), streamPort_);
+    } else if (exposeLan) {
+        if (!AddListener("0.0.0.0")) {
+            Stop();
+            return false;
+        }
+        std::printf("[NET] LAN TCP Server listening on 0.0.0.0:%u (UDP discovery: %u)\n",
+                    streamPort_, discoveryPort_);
+        for (const auto& ip : GetLocalIPv4Addresses()) {
+            std::printf("[NET]   Connect from iPad -> %s:%u\n", ip.c_str(), streamPort_);
+        }
     } else {
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    }
+        // Safe default: bind ONLY to 127.0.0.1 + any active Tailscale private VPN IP (100.64.0.0/10).
+        // Never exposes the public ISP modem IP!
+        if (!AddListener("127.0.0.1")) {
+            Stop();
+            return false;
+        }
+        std::printf("[NET] Localhost bind active (127.0.0.1:%u)\n", streamPort_);
 
-    if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        std::fprintf(stderr, "[NET] bind(port %u) failed: %d\n", streamPort_, WSAGetLastError());
-        Stop();
-        return false;
-    }
-
-    if (listen(listenSock_, 4) == SOCKET_ERROR) {
-        std::fprintf(stderr, "[NET] listen() failed: %d\n", WSAGetLastError());
-        Stop();
-        return false;
+        auto tsIps = GetTailscaleIPv4Addresses();
+        for (const auto& tsIp : tsIps) {
+            if (AddListener(tsIp)) {
+                std::printf("[VPN] Tailscale encrypted remote access active! Connect from iPad anywhere -> %s:%u\n",
+                            tsIp.c_str(), streamPort_);
+            }
+        }
+        if (tsIps.empty()) {
+            std::printf("[VPN] Tailscale not detected yet (public IP stays closed for safety).\n");
+        }
     }
 
     running_.store(true);
     acceptThread_ = std::thread(&StreamServer::AcceptLoop, this);
+    inputThread_ = std::thread(&StreamServer::InputPollLoop, this);
     if (exposeLan && discoveryPort_ > 0) {
         discoveryThread_ = std::thread(&StreamServer::DiscoveryLoop, this);
     }
     if (enableUsb) {
         usbThread_ = std::thread(&StreamServer::UsbAutoConnectLoop, this);
+        std::printf("[USB] Apple usbmuxd auto-connect active\n");
     }
-
-    if (exposeLan) {
-        std::printf("[NET] LAN TCP Server listening on 0.0.0.0:%u (UDP discovery: %u)\n",
-                    streamPort_, discoveryPort_);
-        auto ips = GetLocalIPv4Addresses();
-        for (const auto& ip : ips) {
-            std::printf("[NET]   Wi-Fi/LAN connect -> %s:%u\n", ip.c_str(), streamPort_);
-        }
-    } else {
-        std::printf("[NET] Localhost-only bind (127.0.0.1:%u) — safe on modem-direct/public IP\n", streamPort_);
-    }
-
-    if (enableUsb) {
-        std::printf("[USB] Apple usbmuxd auto-connect active (connect iPad via USB + open iPad Mirror app)\n");
-    }
+    std::printf("[INPUT] Remote mouse/touch/keyboard control: %s\n", enableInput_ ? "ENABLED" : "DISABLED");
     return true;
 }
 
-void StreamServer::UpdateVideoParams(uint32_t width, uint32_t height, uint32_t fps) {
+void StreamServer::UpdateVideoParams(uint32_t width, uint32_t height, uint32_t fps, RECT monitorRect) {
     width_.store(width);
     height_.store(height);
     fps_.store(fps);
+    inputInjector_.SetMonitorRect(monitorRect);
 
     std::lock_guard<std::mutex> lock(clientsMutex_);
     for (auto& c : clients_) {
@@ -144,10 +214,10 @@ bool StreamServer::RegisterClientSocket(SOCKET clientSock, const std::string& la
     int sndBuf = (usbDeviceId != 0) ? (512 * 1024) : (256 * 1024);
     setsockopt(clientSock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
 
-    DWORD sndTimeoutMs = 200;
+    DWORD sndTimeoutMs = 300;
     setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTimeoutMs), sizeof(sndTimeoutMs));
 
-    DWORD rcvTimeoutMs = 0; // Non-blocking checks via FIONREAD
+    DWORD rcvTimeoutMs = 50;
     setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeoutMs), sizeof(rcvTimeoutMs));
 
     StreamHeader hdr{};
@@ -176,9 +246,16 @@ bool StreamServer::RegisterClientSocket(SOCKET clientSock, const std::string& la
 
 void StreamServer::AcceptLoop() {
     while (running_.load()) {
+        if (listenSocks_.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+
         fd_set readSet;
         FD_ZERO(&readSet);
-        FD_SET(listenSock_, &readSet);
+        for (SOCKET ls : listenSocks_) {
+            FD_SET(ls, &readSet);
+        }
 
         timeval tv{};
         tv.tv_sec = 0;
@@ -189,18 +266,23 @@ void StreamServer::AcceptLoop() {
             continue;
         }
 
-        sockaddr_in clientAddr{};
-        int addrLen = sizeof(clientAddr);
-        SOCKET clientSock = accept(listenSock_, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
-        if (clientSock == INVALID_SOCKET) {
-            continue;
+        for (SOCKET ls : listenSocks_) {
+            if (!FD_ISSET(ls, &readSet)) {
+                continue;
+            }
+            sockaddr_in clientAddr{};
+            int addrLen = sizeof(clientAddr);
+            SOCKET clientSock = accept(ls, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
+            if (clientSock == INVALID_SOCKET) {
+                continue;
+            }
+
+            char ipStr[INET_ADDRSTRLEN]{};
+            inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, sizeof(ipStr));
+            std::string remote = std::string(ipStr) + ":" + std::to_string(ntohs(clientAddr.sin_port));
+
+            RegisterClientSocket(clientSock, remote, 0);
         }
-
-        char ipStr[INET_ADDRSTRLEN]{};
-        inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, sizeof(ipStr));
-        std::string remote = std::string(ipStr) + ":" + std::to_string(ntohs(clientAddr.sin_port));
-
-        RegisterClientSocket(clientSock, remote, 0);
     }
 }
 
@@ -288,17 +370,79 @@ void StreamServer::DiscoveryLoop() {
     closesocket(udpSock);
 }
 
-void StreamServer::PollClientCommandsLocked() {
-    for (auto& c : clients_) {
+bool StreamServer::RecvExact(SOCKET sock, uint8_t* dst, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        int n = recv(sock, reinterpret_cast<char*>(dst + got), static_cast<int>(len - got), 0);
+        if (n <= 0) {
+            return false;
+        }
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void StreamServer::DrainClientInputLocked(Client& client) {
+    for (int iter = 0; iter < 64; ++iter) {
         u_long avail = 0;
-        if (ioctlsocket(c.sock, FIONREAD, &avail) == 0 && avail >= 4) {
-            uint8_t cmd[4]{};
-            int n = recv(c.sock, reinterpret_cast<char*>(cmd), 4, 0);
-            if (n == 4 && ReadBE32(cmd) == kCmdIdrMagic) {
-                idrRequested_.store(true);
-                c.waitingForKeyframe = true;
+        if (ioctlsocket(client.sock, FIONREAD, &avail) != 0 || avail < 4) {
+            break;
+        }
+
+        uint8_t magicBuf[4]{};
+        if (!RecvExact(client.sock, magicBuf, 4)) {
+            break;
+        }
+
+        const uint32_t magic = ReadBE32(magicBuf);
+        if (magic == kCmdIdrMagic) {
+            idrRequested_.store(true);
+            client.waitingForKeyframe = true;
+            continue;
+        }
+
+        // All input commands are 8 bytes total (4-byte magic + 4-byte payload)
+        if (magic == kCmdMovMagic || magic == kCmdBtnMagic || magic == kCmdWhlMagic ||
+            magic == kCmdKeyMagic || magic == kCmdTxtMagic) {
+            uint8_t payload[4]{};
+            if (!RecvExact(client.sock, payload, 4)) {
+                break;
+            }
+            if (!enableInput_) {
+                continue;
+            }
+
+            if (magic == kCmdMovMagic) {
+                uint16_t nx = ReadBE16(payload + 0);
+                uint16_t ny = ReadBE16(payload + 2);
+                inputInjector_.MoveMouseNormalized(nx, ny);
+            } else if (magic == kCmdBtnMagic) {
+                inputInjector_.MouseButton(payload[0], payload[1] != 0);
+            } else if (magic == kCmdWhlMagic) {
+                int16_t dx = static_cast<int16_t>(ReadBE16(payload + 0));
+                int16_t dy = static_cast<int16_t>(ReadBE16(payload + 2));
+                inputInjector_.MouseWheel(dx, dy);
+            } else if (magic == kCmdKeyMagic) {
+                uint16_t vk = ReadBE16(payload + 0);
+                bool down = (payload[2] != 0);
+                inputInjector_.KeyEvent(vk, down);
+            } else if (magic == kCmdTxtMagic) {
+                uint16_t utf16 = ReadBE16(payload + 0);
+                inputInjector_.UnicodeChar(utf16);
             }
         }
+    }
+}
+
+void StreamServer::InputPollLoop() {
+    while (running_.load()) {
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex_);
+            for (auto& c : clients_) {
+                DrainClientInputLocked(c);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 }
 
@@ -320,8 +464,6 @@ void StreamServer::BroadcastFrame(const uint8_t* data, size_t size, uint64_t tim
     if (clients_.empty()) {
         return;
     }
-
-    PollClientCommandsLocked();
 
     FrameHeader fhdr{};
     fhdr.flags = isKeyframe ? kFrameFlagKeyframe : 0u;
@@ -369,13 +511,18 @@ bool StreamServer::ConsumeIdrRequest() {
 void StreamServer::Stop() {
     running_.store(false);
 
-    if (listenSock_ != INVALID_SOCKET) {
-        closesocket(listenSock_);
-        listenSock_ = INVALID_SOCKET;
+    for (SOCKET ls : listenSocks_) {
+        if (ls != INVALID_SOCKET) {
+            closesocket(ls);
+        }
     }
+    listenSocks_.clear();
 
     if (acceptThread_.joinable()) {
         acceptThread_.join();
+    }
+    if (inputThread_.joinable()) {
+        inputThread_.join();
     }
     if (discoveryThread_.joinable()) {
         discoveryThread_.join();

@@ -5,11 +5,13 @@ struct ContentView: View {
     @StateObject private var discovery = HostDiscovery()
     @StateObject private var connection = MirrorConnection()
 
-    @AppStorage("lastHostIP") private var manualIP: String = ""
+    @AppStorage("lastHostIP") private var manualIP: String = "100.115.130.100"
     @AppStorage("lastHostPort") private var manualPort: String = "9876"
 
     @State private var showHUD = true
     @State private var fillScreen = false
+    @State private var inputEnabled = true
+    @State private var showSoftwareKeyboard = false
 
     private var isStreamingViewActive: Bool {
         if case .streaming = connection.state { return true }
@@ -37,6 +39,7 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = active
             if active {
                 showHUD = true
+                showSoftwareKeyboard = false
             }
         }
     }
@@ -44,6 +47,47 @@ struct ContentView: View {
     private var launcherView: some View {
         NavigationStack {
             List {
+                Section {
+                    HStack {
+                        Text("PC 주소")
+                            .frame(width: 80, alignment: .leading)
+                        TextField("Tailscale IP (예: 100.x.x.x)", text: $manualIP)
+                            .keyboardType(.decimalPad)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    HStack {
+                        Text("포트")
+                            .frame(width: 80, alignment: .leading)
+                        TextField("9876", text: $manualPort)
+                            .keyboardType(.numberPad)
+                    }
+                    Button {
+                        let portNum = UInt16(manualPort) ?? MirrorProtocol.defaultPort
+                        connection.connect(host: manualIP, port: portNum)
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if case .connecting(let msg) = connection.state {
+                                ProgressView()
+                                    .padding(.trailing, 8)
+                                Text(msg)
+                            } else {
+                                Image(systemName: "globe")
+                                Text("원격 연결 (Tailscale / Wi-Fi)")
+                                    .fontWeight(.semibold)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .disabled(manualIP.trimmingCharacters(in: .whitespaces).isEmpty)
+                } header: {
+                    Text("외부 / 무선 원격 연결 (Tailscale VPN 추천)")
+                } footer: {
+                    Text("iPad에 Tailscale 앱을 켜두면 카페 Wi-Fi나 5G에서도 집 PC로 안전하게 원격 접속 및 키보드·마우스 제어가 가능합니다.")
+                }
+
                 Section {
                     HStack(spacing: 12) {
                         Image(systemName: "cable.connector")
@@ -59,7 +103,7 @@ struct ContentView: View {
                                 Text(connection.isUsbListening ? "USB 직결 대기 중 (포트 \(manualPort))" : "USB 직결 대기 중지됨")
                                     .font(.headline)
                             }
-                            Text("PC와 USB 케이블로 연결하고 ipad_mirror_host.exe를 실행하면 자동으로 미러링이 시작됩니다.")
+                            Text("PC와 USB 케이블로 연결하고 호스트를 실행하면 자동으로 미러링이 시작됩니다.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -84,18 +128,11 @@ struct ContentView: View {
                         .padding(.vertical, 2)
                     }
                 } header: {
-                    Text("USB 케이블 직결 (초저지연 · 추천)")
+                    Text("USB 케이블 직결 (집에서 초저지연)")
                 }
 
-                Section {
-                    if discovery.hosts.isEmpty {
-                        HStack(spacing: 12) {
-                            ProgressView()
-                            Text("같은 Wi-Fi의 Windows PC 호스트를 검색하는 중...")
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 8)
-                    } else {
+                if !discovery.hosts.isEmpty {
+                    Section {
                         ForEach(discovery.hosts) { host in
                             Button {
                                 manualIP = host.ip
@@ -122,48 +159,9 @@ struct ContentView: View {
                                 .padding(.vertical, 4)
                             }
                         }
+                    } header: {
+                        Text("같은 Wi-Fi에서 자동 검색된 PC")
                     }
-                } header: {
-                    Text("Wi-Fi / LAN 자동 검색된 PC")
-                }
-
-                Section {
-                    HStack {
-                        Text("PC IP 주소")
-                            .frame(width: 90, alignment: .leading)
-                        TextField("예: 192.168.0.10", text: $manualIP)
-                            .keyboardType(.decimalPad)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                    HStack {
-                        Text("포트")
-                            .frame(width: 90, alignment: .leading)
-                        TextField("9876", text: $manualPort)
-                            .keyboardType(.numberPad)
-                    }
-                    Button {
-                        let portNum = UInt16(manualPort) ?? MirrorProtocol.defaultPort
-                        connection.connect(host: manualIP, port: portNum)
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if case .connecting(let msg) = connection.state {
-                                ProgressView()
-                                    .padding(.trailing, 8)
-                                Text(msg)
-                            } else {
-                                Image(systemName: "play.fill")
-                                Text("네트워크 수동 연결")
-                                    .fontWeight(.semibold)
-                            }
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .disabled(manualIP.trimmingCharacters(in: .whitespaces).isEmpty)
-                } header: {
-                    Text("수동 IP 연결")
                 }
 
                 if case .failed(let message) = connection.state {
@@ -183,16 +181,20 @@ struct ContentView: View {
 
             DisplayLayerView(connection: connection, fillScreen: fillScreen)
                 .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showHUD.toggle()
-                    }
-                }
+
+            RemoteInputOverlay(
+                connection: connection,
+                videoWidth: connection.streamWidth,
+                videoHeight: connection.streamHeight,
+                fillScreen: fillScreen,
+                inputEnabled: inputEnabled,
+                showSoftwareKeyboard: $showSoftwareKeyboard
+            )
+            .ignoresSafeArea()
 
             if showHUD {
                 VStack {
-                    HStack(spacing: 16) {
+                    HStack(spacing: 10) {
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(.green)
@@ -208,10 +210,28 @@ struct ContentView: View {
                         Spacer()
 
                         Button {
+                            inputEnabled.toggle()
+                        } label: {
+                            Label(inputEnabled ? "제어 ON" : "보기 전용",
+                                  systemImage: inputEnabled ? "cursorarrow.click.2" : "eye")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(inputEnabled ? .green : .gray)
+
+                        Button {
+                            showSoftwareKeyboard.toggle()
+                        } label: {
+                            Label("키보드", systemImage: "keyboard")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+
+                        Button {
                             fillScreen.toggle()
                         } label: {
-                            Label(fillScreen ? "원본 비율" : "화면 채우기",
-                                  systemImage: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            Image(systemName: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                                 .font(.footnote)
                         }
                         .buttonStyle(.bordered)
@@ -220,13 +240,25 @@ struct ContentView: View {
                         Button {
                             connection.requestKeyframe()
                         } label: {
-                            Label("화면 갱신", systemImage: "arrow.clockwise")
+                            Image(systemName: "arrow.clockwise")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showHUD = false
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up")
                                 .font(.footnote)
                         }
                         .buttonStyle(.bordered)
                         .tint(.white)
 
                         Button(role: .destructive) {
+                            showSoftwareKeyboard = false
                             connection.disconnect(pauseUsbListening: true)
                         } label: {
                             Label("종료", systemImage: "xmark.circle.fill")
@@ -234,15 +266,36 @@ struct ContentView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial.opacity(0.92), in: Capsule())
+                    .padding(.top, 12)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
-                    .padding(.top, 16)
-                    .padding(.horizontal, 20)
 
                     Spacer()
                 }
                 .transition(.opacity)
+            } else {
+                // Minimal corner button to reopen HUD without interfering with remote mouse clicks
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showHUD = true
+                            }
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.footnote)
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(10)
+                                .background(.black.opacity(0.45), in: Circle())
+                        }
+                        .padding(.top, 12)
+                        .padding(.trailing, 16)
+                    }
+                    Spacer()
+                }
             }
         }
         .statusBarHidden(!showHUD)
