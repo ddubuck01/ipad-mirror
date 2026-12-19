@@ -4,6 +4,7 @@ import UIKit
 struct ContentView: View {
     @StateObject private var discovery = HostDiscovery()
     @StateObject private var connection = MirrorConnection()
+    @StateObject private var savedHosts = SavedHostsStore()
 
     @AppStorage("lastHostIP") private var manualIP: String = "100.115.130.100"
     @AppStorage("lastHostPort") private var manualPort: String = "9876"
@@ -12,6 +13,9 @@ struct ContentView: View {
     @State private var fillScreen = false
     @State private var inputEnabled = true
     @State private var showSoftwareKeyboard = false
+
+    @State private var showingAddHostSheet = false
+    @State private var editingHost: SavedHost? = nil
 
     private var isStreamingViewActive: Bool {
         if case .streaming = connection.state { return true }
@@ -42,58 +46,115 @@ struct ContentView: View {
                 showSoftwareKeyboard = false
             }
         }
+        .sheet(isPresented: $showingAddHostSheet) {
+            HostEditorSheet(existing: nil) { name, ip, port, icon in
+                savedHosts.add(name: name, ip: ip, port: port, icon: icon)
+            }
+        }
+        .sheet(item: $editingHost) { target in
+            HostEditorSheet(existing: target) { name, ip, port, icon in
+                var updated = target
+                updated.name = name
+                updated.ip = ip
+                updated.port = port
+                updated.icon = icon
+                savedHosts.update(updated)
+            }
+        }
     }
 
     private var launcherView: some View {
         NavigationStack {
             List {
+                // 1. Saved Favorite PCs (Home / Office 1-tap connect)
                 Section {
-                    HStack {
-                        Text("PC 주소")
-                            .frame(width: 80, alignment: .leading)
-                        TextField("Tailscale IP (예: 100.x.x.x)", text: $manualIP)
-                            .keyboardType(.decimalPad)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                    HStack {
-                        Text("포트")
-                            .frame(width: 80, alignment: .leading)
-                        TextField("9876", text: $manualPort)
-                            .keyboardType(.numberPad)
-                    }
-                    Button {
-                        let portNum = UInt16(manualPort) ?? MirrorProtocol.defaultPort
-                        connection.connect(host: manualIP, port: portNum)
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if case .connecting(let msg) = connection.state {
-                                ProgressView()
-                                    .padding(.trailing, 8)
-                                Text(msg)
-                            } else {
-                                Image(systemName: "globe")
-                                Text("원격 연결 (Tailscale / Wi-Fi)")
-                                    .fontWeight(.semibold)
+                    if savedHosts.hosts.isEmpty {
+                        Text("즐겨찾기 PC가 없습니다. 오른쪽 위 + 버튼으로 집/사무실 PC를 추가해 보세요.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                    } else {
+                        ForEach(savedHosts.hosts) { host in
+                            HStack(spacing: 12) {
+                                Button {
+                                    manualIP = host.ip
+                                    manualPort = String(host.port)
+                                    connection.connect(host: host.ip, port: host.port)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: host.icon)
+                                            .font(.title2)
+                                            .foregroundStyle(.blue)
+                                            .frame(width: 34)
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(host.name)
+                                                .font(.headline)
+                                                .foregroundStyle(.primary)
+                                            Text("\(host.ip):\(host.port)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    editingHost = host
+                                } label: {
+                                    Image(systemName: "pencil.circle")
+                                        .font(.title3)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            Spacer()
+                            .padding(.vertical, 4)
                         }
-                        .padding(.vertical, 4)
+                        .onDelete { offsets in
+                            savedHosts.delete(at: offsets)
+                        }
                     }
-                    .disabled(manualIP.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                    Button {
+                        showingAddHostSheet = true
+                    } label: {
+                        Label("새 PC 즐겨찾기 추가 (사무실 PC 등)", systemImage: "plus.circle.fill")
+                    }
                 } header: {
-                    Text("외부 / 무선 원격 연결 (Tailscale VPN 추천)")
+                    Text("즐겨찾기 PC (탭해서 바로 원격 접속)")
                 } footer: {
-                    Text("iPad에 Tailscale 앱을 켜두면 카페 Wi-Fi나 5G에서도 집 PC로 안전하게 원격 접속 및 키보드·마우스 제어가 가능합니다.")
+                    Text("Tailscale 앱을 켜두면 집 PC·사무실 PC 모두 외부에서 탭 한 번으로 접속됩니다.")
                 }
 
+                // 2. Direct Connection Status / Errors
+                if case .connecting(let msg) = connection.state {
+                    Section {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text(msg)
+                            Spacer()
+                            Button("취소") {
+                                connection.disconnect(pauseUsbListening: false)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                } else if case .failed(let message) = connection.state {
+                    Section {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                // 3. Direct USB Mode
                 Section {
                     HStack(spacing: 12) {
                         Image(systemName: "cable.connector")
                             .font(.title2)
                             .foregroundStyle(connection.isUsbListening ? .green : .secondary)
-                            .frame(width: 36)
+                            .frame(width: 34)
 
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
@@ -128,9 +189,44 @@ struct ContentView: View {
                         .padding(.vertical, 2)
                     }
                 } header: {
-                    Text("USB 케이블 직결 (집에서 초저지연)")
+                    Text("USB 케이블 직결 (초저지연)")
                 }
 
+                // 4. Manual IP Connect
+                Section {
+                    HStack {
+                        Text("PC 주소")
+                            .frame(width: 80, alignment: .leading)
+                        TextField("Tailscale / LAN IP (예: 100.x.x.x)", text: $manualIP)
+                            .keyboardType(.decimalPad)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    HStack {
+                        Text("포트")
+                            .frame(width: 80, alignment: .leading)
+                        TextField("9876", text: $manualPort)
+                            .keyboardType(.numberPad)
+                    }
+                    Button {
+                        let portNum = UInt16(manualPort) ?? MirrorProtocol.defaultPort
+                        connection.connect(host: manualIP, port: portNum)
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Image(systemName: "play.fill")
+                            Text("입력한 주소로 연결")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .disabled(manualIP.trimmingCharacters(in: .whitespaces).isEmpty)
+                } header: {
+                    Text("수동 IP 직접 연결")
+                }
+
+                // 5. Auto-discovered LAN PCs
                 if !discovery.hosts.isEmpty {
                     Section {
                         ForEach(discovery.hosts) { host in
@@ -143,7 +239,7 @@ struct ContentView: View {
                                     Image(systemName: "desktopcomputer")
                                         .font(.title2)
                                         .foregroundStyle(.blue)
-                                        .frame(width: 36)
+                                        .frame(width: 34)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(host.name)
                                             .font(.headline)
@@ -163,15 +259,17 @@ struct ContentView: View {
                         Text("같은 Wi-Fi에서 자동 검색된 PC")
                     }
                 }
-
-                if case .failed(let message) = connection.state {
-                    Section {
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+            }
+            .navigationTitle("iPad Mirror (NVENC)")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        showingAddHostSheet = true
+                    } label: {
+                        Image(systemName: "plus")
                     }
                 }
             }
-            .navigationTitle("iPad Mirror (NVENC)")
         }
     }
 
@@ -285,7 +383,6 @@ struct ContentView: View {
                 }
                 .transition(.opacity)
             } else {
-                // Minimal corner button to reopen HUD without interfering with remote mouse clicks
                 VStack {
                     HStack {
                         Spacer()
@@ -309,5 +406,84 @@ struct ContentView: View {
         }
         .statusBarHidden(!showHUD)
         .persistentSystemOverlays(.hidden)
+    }
+}
+
+private struct HostEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let existing: SavedHost?
+    let onSave: (String, String, UInt16, String) -> Void
+
+    @State private var name: String = ""
+    @State private var ip: String = ""
+    @State private var portText: String = "9876"
+    @State private var icon: String = "building.2.fill"
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("빠른 이름 선택") {
+                    HStack(spacing: 10) {
+                        Button("집 PC") {
+                            name = "집 PC"
+                            icon = "house.fill"
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button("사무실 PC") {
+                            name = "사무실 PC"
+                            icon = "building.2.fill"
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                Section("PC 정보") {
+                    TextField("이름 (예: 사무실 PC)", text: $name)
+                    TextField("Tailscale IP (예: 100.x.x.x)", text: $ip)
+                        .keyboardType(.decimalPad)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("포트 (기본 9876)", text: $portText)
+                        .keyboardType(.numberPad)
+                }
+
+                Section("아이콘") {
+                    Picker("아이콘", selection: $icon) {
+                        ForEach(SavedHost.availableIcons, id: \.symbol) { item in
+                            Label(item.label, systemImage: item.symbol).tag(item.symbol)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            .navigationTitle(existing == nil ? "PC 즐겨찾기 추가" : "PC 정보 수정")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("취소") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("저장") {
+                        let portNum = UInt16(portText) ?? MirrorProtocol.defaultPort
+                        onSave(name, ip, portNum, icon)
+                        dismiss()
+                    }
+                    .disabled(
+                        name.trimmingCharacters(in: .whitespaces).isEmpty ||
+                        ip.trimmingCharacters(in: .whitespaces).isEmpty
+                    )
+                }
+            }
+            .onAppear {
+                if let existing {
+                    name = existing.name
+                    ip = existing.ip
+                    portText = String(existing.port)
+                    icon = existing.icon
+                }
+            }
+        }
     }
 }
