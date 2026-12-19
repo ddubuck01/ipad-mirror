@@ -10,15 +10,19 @@ enum ConnectionState: Equatable {
 }
 
 /// Dedicated background network & decode engine (strictly serialized on `netQueue`).
+/// Supports both direct USB incoming tunnels (via Apple usbmuxd -> NWListener)
+/// and outgoing LAN/Wi-Fi TCP connections (NWConnection).
 private final class StreamClientEngine {
     let decoder = H264StreamDecoder()
 
     var onStateChange: ((ConnectionState) -> Void)?
     var onStreamHeader: ((Int, Int, Int) -> Void)?
     var onStats: ((Double, Double) -> Void)?
+    var onUsbListeningChange: ((Bool) -> Void)?
 
     private let netQueue = DispatchQueue(label: "ipadmirror.network", qos: .userInteractive)
     private var connection: NWConnection?
+    private var usbListener: NWListener?
     private var statsSource: DispatchSourceTimer?
     private var framesInWindow: Int = 0
     private var bytesInWindow: Int = 0
@@ -31,6 +35,62 @@ private final class StreamClientEngine {
 
     func attachDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
         decoder.attachDisplayLayer(layer)
+    }
+
+    /// Starts listening on local TCP port so Windows PC host (`usbmuxd`) can connect directly over USB.
+    func startUsbListening(port: UInt16) {
+        netQueue.async { [weak self] in
+            guard let self else { return }
+            self.stopUsbListeningLocked()
+
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                self.notifyUsbListening(false)
+                return
+            }
+
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
+            params.allowLocalEndpointReuse = true
+            params.serviceClass = .interactiveVideo
+
+            do {
+                let listener = try NWListener(using: params, on: nwPort)
+                self.usbListener = listener
+
+                listener.stateUpdateHandler = { [weak self] state in
+                    guard let self, self.usbListener === listener else { return }
+                    switch state {
+                    case .ready:
+                        self.notifyUsbListening(true)
+                    case .failed, .cancelled:
+                        self.notifyUsbListening(false)
+                    default:
+                        break
+                    }
+                }
+
+                listener.newConnectionHandler = { [weak self] incoming in
+                    guard let self else {
+                        incoming.cancel()
+                        return
+                    }
+                    self.acceptIncomingConnectionLocked(incoming)
+                }
+
+                listener.start(queue: self.netQueue)
+            } catch {
+                self.notifyUsbListening(false)
+                self.notifyState(.failed("USB 대기 포트(\(port)) 열기 실패: \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    func stopUsbListening() {
+        netQueue.async { [weak self] in
+            self?.stopUsbListeningLocked()
+        }
     }
 
     func connect(host: String, port: UInt16) {
@@ -54,32 +114,17 @@ private final class StreamClientEngine {
             params.serviceClass = .interactiveVideo
 
             let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-            self.connection = conn
-
-            conn.stateUpdateHandler = { [weak self] newState in
-                guard let self, self.connection === conn else { return }
-                switch newState {
-                case .ready:
-                    self.startStatsTimerLocked()
-                    self.readStreamHeaderLocked(conn: conn)
-                case .failed(let err):
-                    self.failLocked("연결 실패: \(err.localizedDescription)")
-                case .waiting(let err):
-                    self.notifyState(.connecting("대기 중: \(err.localizedDescription)"))
-                case .cancelled:
-                    break
-                default:
-                    break
-                }
-            }
-
-            conn.start(queue: self.netQueue)
+            self.activateConnectionLocked(conn)
         }
     }
 
-    func disconnect() {
+    func disconnect(pauseUsbListening: Bool) {
         netQueue.async { [weak self] in
-            self?.disconnectLocked(emitDisconnected: true)
+            guard let self else { return }
+            if pauseUsbListening {
+                self.stopUsbListeningLocked()
+            }
+            self.disconnectLocked(emitDisconnected: true)
         }
     }
 
@@ -88,6 +133,44 @@ private final class StreamClientEngine {
             guard let conn = self?.connection else { return }
             conn.send(content: MirrorProtocol.requestIdrPacket, completion: .contentProcessed { _ in })
         }
+    }
+
+    private func acceptIncomingConnectionLocked(_ incoming: NWConnection) {
+        disconnectLocked(emitDisconnected: false)
+        notifyState(.connecting("USB 직결 연결 중..."))
+        decoder.reset()
+        activateConnectionLocked(incoming)
+    }
+
+    private func activateConnectionLocked(_ conn: NWConnection) {
+        connection = conn
+
+        conn.stateUpdateHandler = { [weak self] newState in
+            guard let self, self.connection === conn else { return }
+            switch newState {
+            case .ready:
+                self.startStatsTimerLocked()
+                self.readStreamHeaderLocked(conn: conn)
+            case .failed(let err):
+                self.failLocked("연결 실패: \(err.localizedDescription)")
+            case .waiting(let err):
+                self.notifyState(.connecting("대기 중: \(err.localizedDescription)"))
+            case .cancelled:
+                break
+            default:
+                break
+            }
+        }
+
+        conn.start(queue: netQueue)
+    }
+
+    private func stopUsbListeningLocked() {
+        usbListener?.stateUpdateHandler = nil
+        usbListener?.newConnectionHandler = nil
+        usbListener?.cancel()
+        usbListener = nil
+        notifyUsbListening(false)
     }
 
     private func disconnectLocked(emitDisconnected: Bool) {
@@ -226,11 +309,18 @@ private final class StreamClientEngine {
             self?.onStats?(fps, mbps)
         }
     }
+
+    private func notifyUsbListening(_ active: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onUsbListeningChange?(active)
+        }
+    }
 }
 
 @MainActor
 final class MirrorConnection: ObservableObject {
     @Published private(set) var state: ConnectionState = .disconnected
+    @Published private(set) var isUsbListening: Bool = false
     @Published private(set) var streamWidth: Int = 0
     @Published private(set) var streamHeight: Int = 0
     @Published private(set) var targetFps: Int = 0
@@ -252,10 +342,21 @@ final class MirrorConnection: ObservableObject {
             self?.currentFps = fps
             self?.bitrateMbps = mbps
         }
+        engine.onUsbListeningChange = { [weak self] listening in
+            self?.isUsbListening = listening
+        }
     }
 
     func attachDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
         engine.attachDisplayLayer(layer)
+    }
+
+    func startUsbListening(port: UInt16 = MirrorProtocol.defaultPort) {
+        engine.startUsbListening(port: port)
+    }
+
+    func stopUsbListening() {
+        engine.stopUsbListening()
     }
 
     func connect(host: String, port: UInt16) {
@@ -267,8 +368,8 @@ final class MirrorConnection: ObservableObject {
         engine.connect(host: trimmedHost, port: port)
     }
 
-    func disconnect() {
-        engine.disconnect()
+    func disconnect(pauseUsbListening: Bool = true) {
+        engine.disconnect(pauseUsbListening: pauseUsbListening)
     }
 
     func requestKeyframe() {

@@ -1,5 +1,6 @@
 #include "stream_server.hpp"
 #include "protocol.hpp"
+#include "usbmux_client.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -42,6 +43,7 @@ std::vector<std::string> StreamServer::GetLocalIPv4Addresses() {
 }
 
 bool StreamServer::Start(uint16_t streamPort, uint16_t discoveryPort,
+                         bool exposeLan, bool enableUsb,
                          uint32_t width, uint32_t height, uint32_t fps) {
     Stop();
 
@@ -77,8 +79,12 @@ bool StreamServer::Start(uint16_t streamPort, uint16_t discoveryPort,
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(streamPort_);
+    if (exposeLan) {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else {
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    }
 
     if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         std::fprintf(stderr, "[NET] bind(port %u) failed: %d\n", streamPort_, WSAGetLastError());
@@ -94,15 +100,26 @@ bool StreamServer::Start(uint16_t streamPort, uint16_t discoveryPort,
 
     running_.store(true);
     acceptThread_ = std::thread(&StreamServer::AcceptLoop, this);
-    if (discoveryPort_ > 0) {
+    if (exposeLan && discoveryPort_ > 0) {
         discoveryThread_ = std::thread(&StreamServer::DiscoveryLoop, this);
     }
+    if (enableUsb) {
+        usbThread_ = std::thread(&StreamServer::UsbAutoConnectLoop, this);
+    }
 
-    std::printf("[NET] TCP Stream Server listening on port %u (UDP discovery beacon: %u)\n",
-                streamPort_, discoveryPort_);
-    auto ips = GetLocalIPv4Addresses();
-    for (const auto& ip : ips) {
-        std::printf("[NET]   Connect from iPad -> %s:%u\n", ip.c_str(), streamPort_);
+    if (exposeLan) {
+        std::printf("[NET] LAN TCP Server listening on 0.0.0.0:%u (UDP discovery: %u)\n",
+                    streamPort_, discoveryPort_);
+        auto ips = GetLocalIPv4Addresses();
+        for (const auto& ip : ips) {
+            std::printf("[NET]   Wi-Fi/LAN connect -> %s:%u\n", ip.c_str(), streamPort_);
+        }
+    } else {
+        std::printf("[NET] Localhost-only bind (127.0.0.1:%u) — safe on modem-direct/public IP\n", streamPort_);
+    }
+
+    if (enableUsb) {
+        std::printf("[USB] Apple usbmuxd auto-connect active (connect iPad via USB + open iPad Mirror app)\n");
     }
     return true;
 }
@@ -112,13 +129,49 @@ void StreamServer::UpdateVideoParams(uint32_t width, uint32_t height, uint32_t f
     height_.store(height);
     fps_.store(fps);
 
-    // Drop existing clients so they reconnect cleanly with the updated StreamHeader.
     std::lock_guard<std::mutex> lock(clientsMutex_);
     for (auto& c : clients_) {
         closesocket(c.sock);
     }
     clients_.clear();
     clientCount_.store(0);
+}
+
+bool StreamServer::RegisterClientSocket(SOCKET clientSock, const std::string& label, uint32_t usbDeviceId) {
+    int nodelay = 1;
+    setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+    int sndBuf = (usbDeviceId != 0) ? (512 * 1024) : (256 * 1024);
+    setsockopt(clientSock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
+
+    DWORD sndTimeoutMs = 200;
+    setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTimeoutMs), sizeof(sndTimeoutMs));
+
+    DWORD rcvTimeoutMs = 0; // Non-blocking checks via FIONREAD
+    setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeoutMs), sizeof(rcvTimeoutMs));
+
+    StreamHeader hdr{};
+    hdr.width = width_.load();
+    hdr.height = height_.load();
+    hdr.fps = fps_.load();
+
+    uint8_t rawHdr[20]{};
+    hdr.Serialize(rawHdr);
+    if (!SendAll(clientSock, rawHdr, sizeof(rawHdr))) {
+        closesocket(clientSock);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        clients_.push_back(Client{clientSock, label, usbDeviceId, true});
+        clientCount_.store(clients_.size());
+    }
+    idrRequested_.store(true);
+    std::printf("[%s] iPad client connected: %s (forcing IDR keyframe)\n",
+                usbDeviceId != 0 ? "USB" : "NET", label.c_str());
+    std::fflush(stdout);
+    return true;
 }
 
 void StreamServer::AcceptLoop() {
@@ -129,7 +182,7 @@ void StreamServer::AcceptLoop() {
 
         timeval tv{};
         tv.tv_sec = 0;
-        tv.tv_usec = 200'000; // 200ms poll for clean shutdown
+        tv.tv_usec = 200'000;
 
         int ready = select(0, &readSet, nullptr, nullptr, &tv);
         if (ready <= 0) {
@@ -143,39 +196,58 @@ void StreamServer::AcceptLoop() {
             continue;
         }
 
-        // Low-latency socket tuning
-        int nodelay = 1;
-        setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-
-        int sndBuf = 256 * 1024;
-        setsockopt(clientSock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
-
-        DWORD sndTimeoutMs = 150;
-        setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTimeoutMs), sizeof(sndTimeoutMs));
-
         char ipStr[INET_ADDRSTRLEN]{};
         inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, sizeof(ipStr));
         std::string remote = std::string(ipStr) + ":" + std::to_string(ntohs(clientAddr.sin_port));
 
-        StreamHeader hdr{};
-        hdr.width = width_.load();
-        hdr.height = height_.load();
-        hdr.fps = fps_.load();
+        RegisterClientSocket(clientSock, remote, 0);
+    }
+}
 
-        uint8_t rawHdr[20]{};
-        hdr.Serialize(rawHdr);
-        if (!SendAll(clientSock, rawHdr, sizeof(rawHdr))) {
-            closesocket(clientSock);
-            continue;
+void StreamServer::UsbAutoConnectLoop() {
+    bool loggedDetectedUsb = false;
+
+    while (running_.load()) {
+        auto devices = UsbmuxClient::ListUsbDevices();
+        if (!devices.empty() && !loggedDetectedUsb) {
+            std::printf("[USB] Detected %zu USB iPad/iOS device(s) via usbmuxd. Waiting for iPad Mirror app...\n",
+                        devices.size());
+            std::fflush(stdout);
+            loggedDetectedUsb = true;
+        } else if (devices.empty()) {
+            loggedDetectedUsb = false;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(clientsMutex_);
-            clients_.push_back(Client{clientSock, remote, true});
-            clientCount_.store(clients_.size());
+        for (const auto& dev : devices) {
+            if (!running_.load()) break;
+
+            bool alreadyConnected = false;
+            {
+                std::lock_guard<std::mutex> lock(clientsMutex_);
+                for (const auto& c : clients_) {
+                    if (c.usbDeviceId == dev.deviceId) {
+                        alreadyConnected = true;
+                        break;
+                    }
+                }
+            }
+            if (alreadyConnected) {
+                continue;
+            }
+
+            SOCKET usbSock = UsbmuxClient::ConnectToDevice(dev.deviceId, streamPort_);
+            if (usbSock != INVALID_SOCKET) {
+                std::string label = "USB-Device#" + std::to_string(dev.deviceId);
+                if (!dev.serialNumber.empty()) {
+                    label += " (" + dev.serialNumber.substr(0, 8) + ")";
+                }
+                RegisterClientSocket(usbSock, label, dev.deviceId);
+            }
         }
-        idrRequested_.store(true);
-        std::printf("[NET] iPad client connected: %s (forcing IDR keyframe)\n", remote.c_str());
+
+        for (int i = 0; i < 10 && running_.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 
@@ -270,7 +342,9 @@ void StreamServer::BroadcastFrame(const uint8_t* data, size_t size, uint64_t tim
 
         bool ok = SendAll(it->sock, rawHdr, sizeof(rawHdr)) && SendAll(it->sock, data, size);
         if (!ok) {
-            std::printf("[NET] Client disconnected: %s\n", it->remoteAddr.c_str());
+            std::printf("[%s] Client disconnected: %s\n",
+                        it->usbDeviceId != 0 ? "USB" : "NET", it->remoteAddr.c_str());
+            std::fflush(stdout);
             closesocket(it->sock);
             it = clients_.erase(it);
         } else {
@@ -305,6 +379,9 @@ void StreamServer::Stop() {
     }
     if (discoveryThread_.joinable()) {
         discoveryThread_.join();
+    }
+    if (usbThread_.joinable()) {
+        usbThread_.join();
     }
 
     {

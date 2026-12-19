@@ -10,6 +10,7 @@ add_executable(ipad_mirror_host
     src/dxgi_capture.cpp
     src/nvenc_encoder.cpp
     src/stream_server.cpp
+    src/usbmux_client.cpp
 )
 
 target_include_directories(ipad_mirror_host PRIVATE

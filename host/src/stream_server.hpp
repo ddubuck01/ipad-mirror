@@ -20,6 +20,7 @@ public:
     StreamServer& operator=(const StreamServer&) = delete;
 
     bool Start(uint16_t streamPort, uint16_t discoveryPort,
+               bool exposeLan, bool enableUsb,
                uint32_t width, uint32_t height, uint32_t fps);
 
     // Updates stream metadata if desktop resolution changes (reconnects clients cleanly).
@@ -43,11 +44,14 @@ private:
     struct Client {
         SOCKET sock = INVALID_SOCKET;
         std::string remoteAddr;
+        uint32_t usbDeviceId = 0; // Non-zero when connected via Apple usbmuxd USB tunnel
         bool waitingForKeyframe = true;
     };
 
     void AcceptLoop();
     void DiscoveryLoop();
+    void UsbAutoConnectLoop();
+    bool RegisterClientSocket(SOCKET clientSock, const std::string& label, uint32_t usbDeviceId);
     void PollClientCommandsLocked();
     static bool SendAll(SOCKET sock, const uint8_t* data, size_t len);
 
@@ -66,6 +70,7 @@ private:
     std::string hostname_;
     std::thread acceptThread_;
     std::thread discoveryThread_;
+    std::thread usbThread_;
 
     mutable std::mutex clientsMutex_;
     std::vector<Client> clients_;

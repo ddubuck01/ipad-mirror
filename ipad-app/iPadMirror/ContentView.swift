@@ -26,6 +26,8 @@ struct ContentView: View {
         }
         .onAppear {
             discovery.start()
+            let portNum = UInt16(manualPort) ?? MirrorProtocol.defaultPort
+            connection.startUsbListening(port: portNum)
         }
         .onDisappear {
             discovery.stop()
@@ -42,6 +44,49 @@ struct ContentView: View {
     private var launcherView: some View {
         NavigationStack {
             List {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "cable.connector")
+                            .font(.title2)
+                            .foregroundStyle(connection.isUsbListening ? .green : .secondary)
+                            .frame(width: 36)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(connection.isUsbListening ? .green : .orange)
+                                    .frame(width: 8, height: 8)
+                                Text(connection.isUsbListening ? "USB 직결 대기 중 (포트 \(manualPort))" : "USB 직결 대기 중지됨")
+                                    .font(.headline)
+                            }
+                            Text("PC와 USB 케이블로 연결하고 ipad_mirror_host.exe를 실행하면 자동으로 미러링이 시작됩니다.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    Button {
+                        if connection.isUsbListening {
+                            connection.stopUsbListening()
+                        } else {
+                            let portNum = UInt16(manualPort) ?? MirrorProtocol.defaultPort
+                            connection.startUsbListening(port: portNum)
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Image(systemName: connection.isUsbListening ? "pause.circle" : "cable.connector")
+                            Text(connection.isUsbListening ? "USB 대기 중지" : "USB 직결 대기 시작")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("USB 케이블 직결 (초저지연 · 추천)")
+                }
+
                 Section {
                     if discovery.hosts.isEmpty {
                         HStack(spacing: 12) {
@@ -79,7 +124,7 @@ struct ContentView: View {
                         }
                     }
                 } header: {
-                    Text("자동 검색된 PC")
+                    Text("Wi-Fi / LAN 자동 검색된 PC")
                 }
 
                 Section {
@@ -103,13 +148,13 @@ struct ContentView: View {
                     } label: {
                         HStack {
                             Spacer()
-                            if case .connecting = connection.state {
+                            if case .connecting(let msg) = connection.state {
                                 ProgressView()
                                     .padding(.trailing, 8)
-                                Text("연결 중...")
+                                Text(msg)
                             } else {
                                 Image(systemName: "play.fill")
-                                Text("미러링 시작")
+                                Text("네트워크 수동 연결")
                                     .fontWeight(.semibold)
                             }
                             Spacer()
@@ -118,7 +163,7 @@ struct ContentView: View {
                     }
                     .disabled(manualIP.trimmingCharacters(in: .whitespaces).isEmpty)
                 } header: {
-                    Text("수동 연결")
+                    Text("수동 IP 연결")
                 }
 
                 if case .failed(let message) = connection.state {
@@ -126,19 +171,6 @@ struct ContentView: View {
                         Label(message, systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
                     }
-                }
-
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("1. Windows PC에서 `ipad_mirror_host.exe`를 실행하세요.")
-                        Text("2. Windows 방화벽에서 TCP 9876 / UDP 9877 포트를 허용하세요.")
-                        Text("3. PC와 iPad가 같은 로컬 네트워크(Wi-Fi 5/6)에 연결되어 있어야 합니다.")
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("연결 안내")
                 }
             }
             .navigationTitle("iPad Mirror (NVENC)")
@@ -195,7 +227,7 @@ struct ContentView: View {
                         .tint(.white)
 
                         Button(role: .destructive) {
-                            connection.disconnect()
+                            connection.disconnect(pauseUsbListening: true)
                         } label: {
                             Label("종료", systemImage: "xmark.circle.fill")
                                 .font(.footnote)

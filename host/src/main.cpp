@@ -31,9 +31,11 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
 struct Options {
     uint32_t monitor = 0;
     uint32_t fps = 60;
-    uint32_t bitrateMbps = 12;
+    uint32_t bitrateMbps = 20;
     uint16_t port = mirror::kDefaultStreamPort;
     uint16_t discoveryPort = mirror::kDefaultDiscoveryPort;
+    bool exposeLan = false; // Default false: USB + localhost only (safe on public/modem IP)
+    bool enableUsb = true;  // Default true: auto-connect to USB iPad via Apple usbmuxd
     uint32_t maxSeconds = 0; // Optional self-test timeout (0 = run forever)
 };
 
@@ -43,9 +45,11 @@ void PrintUsage(const char* exe) {
         "Usage: %s [options]\n"
         "  --monitor <idx>        Monitor index to capture (default: 0)\n"
         "  --fps <n>              Target FPS (default: 60)\n"
-        "  --bitrate <mbps>       Target CBR bitrate in Mbps (default: 12)\n"
-        "  --port <port>          TCP stream port (default: 9876)\n"
-        "  --discovery <port>     UDP LAN beacon port, 0 to disable (default: 9877)\n"
+        "  --bitrate <mbps>       Target CBR bitrate in Mbps (default: 20)\n"
+        "  --port <port>          Stream port (default: 9876)\n"
+        "  --lan                  Also allow Wi-Fi/LAN connections (binds 0.0.0.0)\n"
+        "  --no-usb               Disable Apple usbmuxd USB auto-connect\n"
+        "  --discovery <port>     UDP LAN beacon port when --lan is set (default: 9877)\n"
         "  --duration <sec>       Auto-exit after N seconds (0 = unlimited)\n"
         "  --help                 Show this help\n",
         exe);
@@ -73,6 +77,10 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             uint32_t p = 0;
             if (!nextVal(p) || p == 0 || p > 65535) return false;
             opt.port = static_cast<uint16_t>(p);
+        } else if (arg == "--lan") {
+            opt.exposeLan = true;
+        } else if (arg == "--no-usb") {
+            opt.enableUsb = false;
         } else if (arg == "--discovery") {
             uint32_t p = 0;
             if (!nextVal(p) || p > 65535) return false;
@@ -132,7 +140,8 @@ int main(int argc, char** argv) {
     }
 
     mirror::StreamServer server;
-    if (!server.Start(opt.port, opt.discoveryPort, encCfg.width, encCfg.height, encCfg.fps)) {
+    if (!server.Start(opt.port, opt.discoveryPort, opt.exposeLan, opt.enableUsb,
+                      encCfg.width, encCfg.height, encCfg.fps)) {
         std::fprintf(stderr, "[FATAL] Failed to start TCP stream server.\n");
         timeEndPeriod(1);
         return 1;
