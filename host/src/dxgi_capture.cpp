@@ -191,7 +191,12 @@ bool DxgiCapture::CreateDuplicationAndTexture() {
 
     HRESULT hr = output1_->DuplicateOutput(device_.Get(), duplication_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) {
-        std::fprintf(stderr, "[DXGI] DuplicateOutput failed: 0x%08lX\n", static_cast<unsigned long>(hr));
+        static HRESULT lastLoggedHr = S_OK;
+        if (hr != lastLoggedHr) {
+            std::fprintf(stderr, "[DXGI] DuplicateOutput failed: 0x%08lX (screensaver/lock/UAC active — waiting to recover)\n",
+                         static_cast<unsigned long>(hr));
+            lastLoggedHr = hr;
+        }
         return false;
     }
 

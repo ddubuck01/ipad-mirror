@@ -38,6 +38,7 @@ public:
     bool HasClients() const;
     size_t GetClientCount() const;
     bool ConsumeIdrRequest();
+    void RequestIdr() { idrRequested_.store(true); }
 
     void Stop();
 

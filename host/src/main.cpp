@@ -185,7 +185,9 @@ int main(int argc, char** argv) {
 
     const uint64_t frameIntervalUs = 1'000'000ULL / opt.fps;
     uint64_t lastStatsUs = startUs;
+    uint64_t lastKeepAliveUs = startUs;
     uint64_t nextFrameDeadlineUs = startUs;
+    bool prevHasClients = false;
     uint64_t encodedFramesInSec = 0;
     uint64_t encodedBytesInSec = 0;
     uint64_t totalEncodeUsInSec = 0;
@@ -199,13 +201,36 @@ int main(int argc, char** argv) {
             break;
         }
 
+        // Prevent Windows screensaver, monitor sleep, and system standby while mirrored
+        const bool hasClients = server.HasClients();
+        if (hasClients && !prevHasClients) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+            // Automatically wake an idle display/screensaver when an iPad connects
+            INPUT wake[2]{};
+            wake[0].type = INPUT_MOUSE;
+            wake[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+            wake[0].mi.dx = 1;
+            wake[1].type = INPUT_MOUSE;
+            wake[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+            wake[1].mi.dx = -1;
+            SendInput(2, wake, sizeof(INPUT));
+            lastKeepAliveUs = nowUs;
+        } else if (hasClients && (nowUs - lastKeepAliveUs) >= 25'000'000ULL) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+            lastKeepAliveUs = nowUs;
+        } else if (!hasClients && (nowUs - lastKeepAliveUs) >= 45'000'000ULL) {
+            // Keep PC awake & prevent screensaver/DXGI 0x80070005 while waiting for remote connection
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+            lastKeepAliveUs = nowUs;
+        }
+        prevHasClients = hasClients;
+
         uint32_t waitMs = static_cast<uint32_t>(frameIntervalUs / 1000ULL);
         if (waitMs < 1) waitMs = 1;
 
         mirror::CaptureResult capRes = capture.AcquireFrame(waitMs);
         if (capRes == mirror::CaptureResult::AccessLost) {
-            std::printf("[HOST] DXGI access lost (UAC / display change). Reinitializing...\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
             if (capture.ReinitializeDuplication()) {
                 if (capture.GetWidth() != encCfg.width || capture.GetHeight() != encCfg.height) {
                     encCfg.width = capture.GetWidth();
@@ -215,6 +240,9 @@ int main(int argc, char** argv) {
                         break;
                     }
                     server.UpdateVideoParams(encCfg.width, encCfg.height, encCfg.fps, capture.GetMonitorRect());
+                } else {
+                    // Force fresh SPS+PPS+IDR immediately so iPad resumes seamlessly after UAC/lock
+                    server.RequestIdr();
                 }
             }
             continue;
@@ -273,6 +301,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[HOST] Shutting down cleanly...\n");
+    SetThreadExecutionState(ES_CONTINUOUS);
     audioCapture.Stop();
     server.Stop();
     encoder.Shutdown();

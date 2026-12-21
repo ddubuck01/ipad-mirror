@@ -33,6 +33,9 @@ bool IsExtendedVirtualKey(uint16_t vk) {
 } // namespace
 
 void InputInjector::MoveMouseNormalized(uint16_t normX, uint16_t normY) const {
+    // Keep display & screensaver awake on remote input
+    SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+
     const int virtLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int virtTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int virtW = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
