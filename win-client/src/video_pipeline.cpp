@@ -1,5 +1,6 @@
 #include "video_pipeline.hpp"
 
+#include <strmif.h>
 #include <codecapi.h>
 #include <mferror.h>
 
