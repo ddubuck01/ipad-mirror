@@ -115,7 +115,7 @@ final class RemoteInputUIView: UIView, UIKeyInput {
     }
 
     private func detachHardwareMouseHandler() {
-        guard let mouse = GCMouse.coalesced?.mouseInput else { return }
+        guard let mouse = GCMouse.current?.mouseInput else { return }
         mouse.mouseMovedHandler = nil
         mouse.leftButton.pressedChangedHandler = nil
         mouse.rightButton?.pressedChangedHandler = nil
@@ -124,7 +124,7 @@ final class RemoteInputUIView: UIView, UIKeyInput {
     }
 
     private func attachHardwareMouseHandler() {
-        guard let mouse = GCMouse.coalesced?.mouseInput else { return }
+        guard let mouse = GCMouse.current?.mouseInput else { return }
         guard fpsMode else {
             detachHardwareMouseHandler()
             return
@@ -259,7 +259,7 @@ final class RemoteInputUIView: UIView, UIKeyInput {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard inputEnabled else { return }
-        if fpsMode && GCMouse.coalesced != nil {
+        if fpsMode && GCMouse.current != nil {
             // Physical mouse is handled via GCMouse in FPS pointer-lock mode
             return
         }

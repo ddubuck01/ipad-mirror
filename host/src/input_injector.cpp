@@ -72,6 +72,8 @@ void InputInjector::MoveMouseNormalized(uint16_t normX, uint16_t normY) {
             // Anchor position without jumping when entering FPS camera mode
             prevNormX_ = normX;
             prevNormY_ = normY;
+            accumX_ = 0.0;
+            accumY_ = 0.0;
             hasPrevNorm_ = true;
             prevCursorVisible_ = false;
             return;
@@ -82,14 +84,29 @@ void InputInjector::MoveMouseNormalized(uint16_t normX, uint16_t normY) {
         prevNormX_ = normX;
         prevNormY_ = normY;
 
-        // Scale to 1080p-equivalent mouse counts for consistent sensitivity even on 4K displays
+        // Higher relative scale (2.5x) + sub-pixel fractional accumulator so non-locked iPad pointers
+        // can smoothly sweep full vertical pitch (sky -> feet) and wide horizontal yaw without micro-stutter.
+        constexpr double kAutoFpsScale = 2.5;
         const double refW = std::min(monW, 1920.0);
         const double refH = std::min(monH, 1080.0);
-        const int32_t dx = static_cast<int32_t>(std::lround((dNormX / 65535.0) * refW));
-        const int32_t dy = static_cast<int32_t>(std::lround((dNormY / 65535.0) * refH));
+        const double rawDx = (dNormX / 65535.0) * refW * kAutoFpsScale;
+        const double rawDy = (dNormY / 65535.0) * refH * kAutoFpsScale;
 
         // Guard against touchscreen finger lift/re-tap teleports
-        if (std::abs(dx) <= 450 && std::abs(dy) <= 450 && (dx != 0 || dy != 0)) {
+        if (std::abs(rawDx) > 900.0 || std::abs(rawDy) > 900.0) {
+            accumX_ = 0.0;
+            accumY_ = 0.0;
+            return;
+        }
+
+        accumX_ += rawDx;
+        accumY_ += rawDy;
+        const int32_t dx = static_cast<int32_t>(std::trunc(accumX_));
+        const int32_t dy = static_cast<int32_t>(std::trunc(accumY_));
+        accumX_ -= static_cast<double>(dx);
+        accumY_ -= static_cast<double>(dy);
+
+        if (dx != 0 || dy != 0) {
             MoveMouseRelative(static_cast<int16_t>(dx), static_cast<int16_t>(dy));
         }
         return;
@@ -97,6 +114,8 @@ void InputInjector::MoveMouseNormalized(uint16_t normX, uint16_t normY) {
 
     prevNormX_ = normX;
     prevNormY_ = normY;
+    accumX_ = 0.0;
+    accumY_ = 0.0;
     hasPrevNorm_ = true;
     prevCursorVisible_ = true;
 

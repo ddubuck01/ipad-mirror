@@ -27,6 +27,8 @@ private:
     bool prevCursorVisible_ = true;
     uint16_t prevNormX_ = 0;
     uint16_t prevNormY_ = 0;
+    double accumX_ = 0.0;
+    double accumY_ = 0.0;
 };
 
 } // namespace mirror
