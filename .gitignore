@@ -1,4 +1,5 @@
 host/build/
+win-client/build/
 build_ios/
 dist/
 *.ipa

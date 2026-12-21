@@ -41,6 +41,12 @@ Windows PC 화면을 **GPU VRAM 제로카피(Zero-Copy)** 파이프라인으로 
   - `iPadMirror/MirrorConnection.swift`: `Network.framework` 저지연 TCP 수신 클라이언트
   - `iPadMirror/DisplayLayerView.swift`: `AVSampleBufferDisplayLayer` 기반 무지연 비디오 뷰
   - `iPadMirror/ContentView.swift`: PC 자동 검색 목록, 수동 IP 연결, 전체 화면 미러링 및 플로팅 HUD
+- `win-client/` — 네이티브 Windows 노트북 클라이언트 (`WinMirrorClient.exe`, 단일 실행 파일)
+  - `src/video_pipeline.hpp/.cpp`: Media Foundation H.264 저지연 DXVA 하드웨어 디코딩 + Direct3D 11 VideoProcessor NV12→BGRA 렌더링
+  - `src/wasapi_player.hpp/.cpp`: WASAPI 초저지연 PCM16 오디오 출력 (자동 리샘플링 및 지연 방지 버퍼 캡)
+  - `src/stream_client.hpp/.cpp`: Winsock2 저지연 TCP 수신 + 원격 마우스/키보드/휠 입력 전송
+  - `src/saved_hosts.hpp/.cpp` & `src/host_discovery.hpp/.cpp`: Tailscale/LAN 즐겨찾기 PC 저장 및 UDP LAN 자동 검색
+  - `src/main.cpp`: HiDPI 대응 Win32 런처 + 테두리 없는 전체화면 미러링 창
 - `tools/verify_stream.py` — PC 로컬 루프백 프로토콜 및 H.264 NAL(SPS/PPS/IDR/P) 검증 스크립트
 
 ---
@@ -90,10 +96,39 @@ open iPadMirror.xcodeproj
 
 ---
 
-## 3. 프로토콜 요약 (Big-Endian)
+## 3. Windows 노트북 네이티브 클라이언트 (`WinMirrorClient.exe`)
+
+외부 런타임/DLL 설치가 필요 없는 단일 실행 파일입니다. 데스크탑 호스트(`ipad_mirror_host.exe`)와 동일한 Tailscale IP(`100.x.x.x:9876`) 또는 LAN IP로 바로 연결할 수 있습니다.
+
+### 다운로드 (GitHub Actions)
+GitHub 저장소 상단 **Actions → Build Windows Client → 최신 실행 → Artifacts (`WinMirrorClient-exe`)** 에서 `WinMirrorClient.exe`를 내려받아 바로 실행합니다.
+
+### 직접 빌드 (Windows MSVC)
+```powershell
+cmake -S win-client -B win-client/build -A x64
+cmake --build win-client/build --config Release
+# 결과물: win-client\build\Release\WinMirrorClient.exe
+```
+
+### 바로 접속 CLI 옵션 예시
+```powershell
+.\WinMirrorClient.exe 100.115.130.100 --fullscreen
+```
+
+### 스트리밍 중 단축키
+- `Ctrl + Alt + Enter`: 테두리 없는 전체화면 전환
+- `Ctrl + Alt + M`: PC 소리 음소거 전환
+- `Ctrl + Alt + I`: 원격 마우스/키보드 입력 켜기/끄기
+- `Ctrl + Alt + R`: 화면 새로고침(IDR 키프레임 즉시 요청)
+- `Ctrl + Alt + Q`: 연결 해제
+
+---
+
+## 4. 프로토콜 요약 (Big-Endian)
 
 | 패킷 | 크기 | 구성 |
 |---|---|---|
 | `StreamHeader` (최초 1회) | 20 B | `"IMIR"` (4B) + `version=1` (2B) + `codec=1` (2B) + `width` (4B) + `height` (4B) + `fps` (4B) |
 | `FrameHeader` (프레임마다) | 20 B | `"FRM1"` (4B) + `flags` (4B, bit0=IDR) + `timestampUs` (8B) + `payloadSize` (4B) + `[H.264 Annex-B]` |
-| `IDR Request` (iPad → PC) | 4 B | `"IDR1"` (즉시 SPS+PPS+IDR 키프레임 강제 출력) |
+| `AudioHeader` (오디오마다) | 20 B | `"AUD1"` (4B) + `(sampleRate<<8)\|channels` (4B) + `timestampUs` (8B) + `payloadSize` (4B) + `[PCM16 LE]` |
+| `IDR Request` (Client → PC) | 4 B | `"IDR1"` (즉시 SPS+PPS+IDR 키프레임 강제 출력) |
