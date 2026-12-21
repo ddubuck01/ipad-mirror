@@ -410,6 +410,10 @@ final class MirrorConnection: ObservableObject {
         engine.sendControl(MirrorProtocol.mouseMovePacket(normX: normX, normY: normY))
     }
 
+    func sendMouseRelative(dx: Int16, dy: Int16) {
+        engine.sendControl(MirrorProtocol.mouseRelativePacket(dx: dx, dy: dy))
+    }
+
     func sendMouseButton(button: UInt8, isDown: Bool) {
         engine.sendControl(MirrorProtocol.mouseButtonPacket(button: button, isDown: isDown))
     }

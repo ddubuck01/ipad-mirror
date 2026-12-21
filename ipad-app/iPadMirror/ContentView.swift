@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var showHUD = true
     @State private var fillScreen = false
     @State private var inputEnabled = true
+    @State private var fpsMode = false
     @State private var showSoftwareKeyboard = false
 
     @State private var showingAddHostSheet = false
@@ -286,6 +287,7 @@ struct ContentView: View {
                 videoHeight: connection.streamHeight,
                 fillScreen: fillScreen,
                 inputEnabled: inputEnabled,
+                fpsMode: fpsMode,
                 showSoftwareKeyboard: $showSoftwareKeyboard
             )
             .ignoresSafeArea()
@@ -315,6 +317,16 @@ struct ContentView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(connection.isAudioMuted ? .gray : .white)
+
+                        Button {
+                            fpsMode.toggle()
+                        } label: {
+                            Label(fpsMode ? "FPS 모드" : "데스크톱",
+                                  systemImage: fpsMode ? "scope" : "cursorarrow")
+                                .font(.footnote)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(fpsMode ? .orange : .white)
 
                         Button {
                             inputEnabled.toggle()

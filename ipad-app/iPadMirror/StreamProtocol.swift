@@ -7,6 +7,7 @@ enum MirrorProtocol {
     static let audioMagic: UInt32  = 0x41554431 // "AUD1"
     static let cmdIdrMagic: UInt32 = 0x49445231 // "IDR1"
     static let cmdMovMagic: UInt32 = 0x4D4F5631 // "MOV1"
+    static let cmdRelMagic: UInt32 = 0x52454C31 // "REL1"
     static let cmdBtnMagic: UInt32 = 0x42544E31 // "BTN1"
     static let cmdWhlMagic: UInt32 = 0x57484C31 // "WHL1"
     static let cmdKeyMagic: UInt32 = 0x4B455931 // "KEY1"
@@ -77,6 +78,14 @@ enum MirrorProtocol {
         appendBE32(&data, cmdMovMagic)
         appendBE16(&data, normX)
         appendBE16(&data, normY)
+        return data
+    }
+
+    static func mouseRelativePacket(dx: Int16, dy: Int16) -> Data {
+        var data = Data(capacity: 8)
+        appendBE32(&data, cmdRelMagic)
+        appendBE16(&data, UInt16(bitPattern: dx))
+        appendBE16(&data, UInt16(bitPattern: dy))
         return data
     }
 

@@ -1,6 +1,7 @@
 #include "input_injector.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace mirror {
 
@@ -32,17 +33,77 @@ bool IsExtendedVirtualKey(uint16_t vk) {
 
 } // namespace
 
-void InputInjector::MoveMouseNormalized(uint16_t normX, uint16_t normY) const {
-    // Keep display & screensaver awake on remote input
+bool InputInjector::IsOsCursorVisible() {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(CURSORINFO);
+    if (!GetCursorInfo(&ci)) {
+        return true;
+    }
+    return (ci.flags & CURSOR_SHOWING) != 0;
+}
+
+void InputInjector::MoveMouseRelative(int16_t dx, int16_t dy) {
     SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    if (dx == 0 && dy == 0) {
+        return;
+    }
+
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = static_cast<LONG>(dx);
+    input.mi.dy = static_cast<LONG>(dy);
+    input.mi.dwFlags = MOUSEEVENTF_MOVE; // Pure relative hardware-style delta (no ABSOLUTE!)
+    SendInput(1, &input, sizeof(INPUT));
+}
+
+void InputInjector::MoveMouseNormalized(uint16_t normX, uint16_t normY) {
+    SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+
+    const double monW = static_cast<double>(std::max<LONG>(1, monitorRect_.right - monitorRect_.left));
+    const double monH = static_cast<double>(std::max<LONG>(1, monitorRect_.bottom - monitorRect_.top));
+
+    const bool cursorVisible = IsOsCursorVisible();
+
+    // Auto-FPS mode: when a 3D game (e.g. PUBG) hides the OS cursor for camera aiming,
+    // convert consecutive normalized pointer positions into pure relative MOUSEEVENTF_MOVE deltas.
+    // This prevents the game from interpreting absolute screen coordinates as giant pitch/yaw spikes!
+    if (!cursorVisible) {
+        if (!hasPrevNorm_ || prevCursorVisible_) {
+            // Anchor position without jumping when entering FPS camera mode
+            prevNormX_ = normX;
+            prevNormY_ = normY;
+            hasPrevNorm_ = true;
+            prevCursorVisible_ = false;
+            return;
+        }
+
+        const double dNormX = static_cast<double>(static_cast<int32_t>(normX) - static_cast<int32_t>(prevNormX_));
+        const double dNormY = static_cast<double>(static_cast<int32_t>(normY) - static_cast<int32_t>(prevNormY_));
+        prevNormX_ = normX;
+        prevNormY_ = normY;
+
+        // Scale to 1080p-equivalent mouse counts for consistent sensitivity even on 4K displays
+        const double refW = std::min(monW, 1920.0);
+        const double refH = std::min(monH, 1080.0);
+        const int32_t dx = static_cast<int32_t>(std::lround((dNormX / 65535.0) * refW));
+        const int32_t dy = static_cast<int32_t>(std::lround((dNormY / 65535.0) * refH));
+
+        // Guard against touchscreen finger lift/re-tap teleports
+        if (std::abs(dx) <= 450 && std::abs(dy) <= 450 && (dx != 0 || dy != 0)) {
+            MoveMouseRelative(static_cast<int16_t>(dx), static_cast<int16_t>(dy));
+        }
+        return;
+    }
+
+    prevNormX_ = normX;
+    prevNormY_ = normY;
+    hasPrevNorm_ = true;
+    prevCursorVisible_ = true;
 
     const int virtLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int virtTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int virtW = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
     const int virtH = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-
-    const double monW = static_cast<double>(std::max<LONG>(1, monitorRect_.right - monitorRect_.left));
-    const double monH = static_cast<double>(std::max<LONG>(1, monitorRect_.bottom - monitorRect_.top));
 
     const double px = static_cast<double>(monitorRect_.left) + (static_cast<double>(normX) / 65535.0) * (monW - 1.0);
     const double py = static_cast<double>(monitorRect_.top) + (static_cast<double>(normY) / 65535.0) * (monH - 1.0);
@@ -59,6 +120,8 @@ void InputInjector::MoveMouseNormalized(uint16_t normX, uint16_t normY) const {
 }
 
 void InputInjector::MouseButton(uint8_t button, bool isDown) const {
+    SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+
     INPUT input{};
     input.type = INPUT_MOUSE;
 
@@ -100,6 +163,7 @@ void InputInjector::KeyEvent(uint16_t vkCode, bool isDown) const {
     if (vkCode == 0 || vkCode > 0xFE) {
         return;
     }
+    SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
 
     INPUT input{};
     input.type = INPUT_KEYBOARD;

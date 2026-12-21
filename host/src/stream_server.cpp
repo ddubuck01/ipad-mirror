@@ -402,8 +402,8 @@ void StreamServer::DrainClientInputLocked(Client& client) {
         }
 
         // All input commands are 8 bytes total (4-byte magic + 4-byte payload)
-        if (magic == kCmdMovMagic || magic == kCmdBtnMagic || magic == kCmdWhlMagic ||
-            magic == kCmdKeyMagic || magic == kCmdTxtMagic) {
+        if (magic == kCmdMovMagic || magic == kCmdRelMagic || magic == kCmdBtnMagic ||
+            magic == kCmdWhlMagic || magic == kCmdKeyMagic || magic == kCmdTxtMagic) {
             uint8_t payload[4]{};
             if (!RecvExact(client.sock, payload, 4)) {
                 break;
@@ -416,6 +416,10 @@ void StreamServer::DrainClientInputLocked(Client& client) {
                 uint16_t nx = ReadBE16(payload + 0);
                 uint16_t ny = ReadBE16(payload + 2);
                 inputInjector_.MoveMouseNormalized(nx, ny);
+            } else if (magic == kCmdRelMagic) {
+                int16_t dx = static_cast<int16_t>(ReadBE16(payload + 0));
+                int16_t dy = static_cast<int16_t>(ReadBE16(payload + 2));
+                inputInjector_.MoveMouseRelative(dx, dy);
             } else if (magic == kCmdBtnMagic) {
                 inputInjector_.MouseButton(payload[0], payload[1] != 0);
             } else if (magic == kCmdWhlMagic) {

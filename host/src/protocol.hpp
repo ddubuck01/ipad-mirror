@@ -15,6 +15,7 @@ constexpr uint32_t kAudioMagic  = 0x41554431; // "AUD1" (16-bit LE interleaved P
 // Client -> Host control/input commands
 constexpr uint32_t kCmdIdrMagic = 0x49445231; // "IDR1" (4 bytes total)
 constexpr uint32_t kCmdMovMagic = 0x4D4F5631; // "MOV1" (8 bytes: magic + u16 normX + u16 normY)
+constexpr uint32_t kCmdRelMagic = 0x52454C31; // "REL1" (8 bytes: magic + i16 dx + i16 dy, FPS relative mouse)
 constexpr uint32_t kCmdBtnMagic = 0x42544E31; // "BTN1" (8 bytes: magic + u8 btn + u8 down + u16 pad)
 constexpr uint32_t kCmdWhlMagic = 0x57484C31; // "WHL1" (8 bytes: magic + i16 dx + i16 dy)
 constexpr uint32_t kCmdKeyMagic = 0x4B455931; // "KEY1" (8 bytes: magic + u16 vk + u8 down + u8 flags)

@@ -2,18 +2,27 @@ import SwiftUI
 import UIKit
 import GameController
 
-/// Captures iPadOS touch, hardware mouse/trackpad hover & scroll, hardware keyboard (GCKeyboard),
-/// and on-screen software keyboard (UIKeyInput), forwarding events to the Windows PC host.
+/// Captures iPadOS touch, hardware mouse/trackpad hover & scroll, GCMouse raw relative FPS aiming,
+/// hardware keyboard (GCKeyboard), and on-screen software keyboard (UIKeyInput).
 final class RemoteInputUIView: UIView, UIKeyInput {
     weak var connection: MirrorConnection?
     var videoWidth: Int = 1920
     var videoHeight: Int = 1080
     var fillScreen: Bool = false
     var inputEnabled: Bool = true
+    var fpsMode: Bool = false {
+        didSet {
+            if fpsMode != oldValue {
+                attachHardwareMouseHandler()
+            }
+        }
+    }
 
     private var activeTouch: UITouch?
+    private var lastTouchPoint: CGPoint?
     private var leftButtonDown = false
     private var keyboardObserver: NSObjectProtocol?
+    private var mouseObserver: NSObjectProtocol?
 
     override var canBecomeFirstResponder: Bool { true }
     var hasText: Bool { true }
@@ -29,7 +38,7 @@ final class RemoteInputUIView: UIView, UIKeyInput {
         backgroundColor = .clear
         isMultipleTouchEnabled = true
         setupGestures()
-        setupHardwareKeyboard()
+        setupHardwareDevices()
     }
 
     required init?(coder: NSCoder) {
@@ -43,28 +52,29 @@ final class RemoteInputUIView: UIView, UIKeyInput {
                 NotificationCenter.default.removeObserver(observer)
                 keyboardObserver = nil
             }
+            if let observer = mouseObserver {
+                NotificationCenter.default.removeObserver(observer)
+                mouseObserver = nil
+            }
             GCKeyboard.coalesced?.keyboardInput?.keyChangedHandler = nil
+            detachHardwareMouseHandler()
         } else if keyboardObserver == nil {
-            setupHardwareKeyboard()
+            setupHardwareDevices()
         }
     }
 
     private func setupGestures() {
-        // 1. Hardware mouse / Magic Trackpad hover movement
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
         addGestureRecognizer(hover)
 
-        // 2. Hardware mouse right-click (secondary button)
         let rightClick = UITapGestureRecognizer(target: self, action: #selector(handleRightClick(_:)))
         rightClick.buttonMaskRequired = .secondary
         addGestureRecognizer(rightClick)
 
-        // 3. Two-finger tap -> right click
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleRightClick(_:)))
         twoFingerTap.numberOfTouchesRequired = 2
         addGestureRecognizer(twoFingerTap)
 
-        // 4. Two-finger drag / trackpad / mouse wheel scroll
         let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(handleScroll(_:)))
         scrollPan.allowedScrollTypesMask = .all
         scrollPan.minimumNumberOfTouches = 2
@@ -72,14 +82,24 @@ final class RemoteInputUIView: UIView, UIKeyInput {
         addGestureRecognizer(scrollPan)
     }
 
-    private func setupHardwareKeyboard() {
+    private func setupHardwareDevices() {
         attachHardwareKeyboardHandler()
+        attachHardwareMouseHandler()
+
         keyboardObserver = NotificationCenter.default.addObserver(
             forName: .GCKeyboardDidConnect,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             self?.attachHardwareKeyboardHandler()
+        }
+
+        mouseObserver = NotificationCenter.default.addObserver(
+            forName: .GCMouseDidConnect,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.attachHardwareMouseHandler()
         }
     }
 
@@ -94,11 +114,69 @@ final class RemoteInputUIView: UIView, UIKeyInput {
         }
     }
 
+    private func detachHardwareMouseHandler() {
+        guard let mouse = GCMouse.coalesced?.mouseInput else { return }
+        mouse.mouseMovedHandler = nil
+        mouse.leftButton.pressedChangedHandler = nil
+        mouse.rightButton?.pressedChangedHandler = nil
+        mouse.middleButton?.pressedChangedHandler = nil
+        mouse.scroll.valueChangedHandler = nil
+    }
+
+    private func attachHardwareMouseHandler() {
+        guard let mouse = GCMouse.coalesced?.mouseInput else { return }
+        guard fpsMode else {
+            detachHardwareMouseHandler()
+            return
+        }
+
+        // True raw hardware relative deltas (360-degree FPS aiming for PUBG, etc.)
+        mouse.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
+            let dx = Int16(clamping: Int((deltaX * 1.5).rounded()))
+            let dy = Int16(clamping: Int((-deltaY * 1.5).rounded()))
+            guard dx != 0 || dy != 0 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.inputEnabled, self.fpsMode else { return }
+                self.connection?.sendMouseRelative(dx: dx, dy: dy)
+            }
+        }
+
+        mouse.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
+            Task { @MainActor [weak self] in
+                guard let self, self.inputEnabled, self.fpsMode else { return }
+                self.connection?.sendMouseButton(button: 0, isDown: pressed)
+            }
+        }
+
+        mouse.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+            Task { @MainActor [weak self] in
+                guard let self, self.inputEnabled, self.fpsMode else { return }
+                self.connection?.sendMouseButton(button: 1, isDown: pressed)
+            }
+        }
+
+        mouse.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+            Task { @MainActor [weak self] in
+                guard let self, self.inputEnabled, self.fpsMode else { return }
+                self.connection?.sendMouseButton(button: 2, isDown: pressed)
+            }
+        }
+
+        mouse.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
+            let dx = Int16(clamping: Int((xValue * 40.0).rounded()))
+            let dy = Int16(clamping: Int((yValue * 40.0).rounded()))
+            guard dx != 0 || dy != 0 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.inputEnabled, self.fpsMode else { return }
+                self.connection?.sendMouseWheel(deltaX: dx, deltaY: dy)
+            }
+        }
+    }
+
     // MARK: - Software On-Screen Keyboard (UIKeyInput)
 
     func insertText(_ text: String) {
         guard inputEnabled else { return }
-        // Ignore if a physical GCKeyboard is handling the keystrokes directly
         if GCKeyboard.coalesced != nil { return }
         connection?.sendText(text)
     }
@@ -145,7 +223,7 @@ final class RemoteInputUIView: UIView, UIKeyInput {
     }
 
     @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
-        guard inputEnabled else { return }
+        guard inputEnabled, !fpsMode else { return }
         if gesture.state == .began || gesture.state == .changed {
             let loc = gesture.location(in: self)
             if let (nx, ny) = normalizedCoords(for: loc) {
@@ -155,17 +233,19 @@ final class RemoteInputUIView: UIView, UIKeyInput {
     }
 
     @objc private func handleRightClick(_ gesture: UITapGestureRecognizer) {
-        guard inputEnabled, gesture.state == .ended else { return }
+        guard inputEnabled, !fpsMode, gesture.state == .ended else { return }
         let loc = gesture.location(in: self)
         if let (nx, ny) = normalizedCoords(for: loc) {
             connection?.sendMouseMove(normX: nx, normY: ny)
             connection?.sendMouseButton(button: 1, isDown: true)
-            connection?.sendMouseButton(button: 1, isDown: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                self?.connection?.sendMouseButton(button: 1, isDown: false)
+            }
         }
     }
 
     @objc private func handleScroll(_ gesture: UIPanGestureRecognizer) {
-        guard inputEnabled else { return }
+        guard inputEnabled, !fpsMode else { return }
         if gesture.state == .changed {
             let delta = gesture.translation(in: self)
             gesture.setTranslation(.zero, in: self)
@@ -177,22 +257,32 @@ final class RemoteInputUIView: UIView, UIKeyInput {
         }
     }
 
-    // Single-finger touch / left mouse click & drag
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard inputEnabled else { return }
+        if fpsMode && GCMouse.coalesced != nil {
+            // Physical mouse is handled via GCMouse in FPS pointer-lock mode
+            return
+        }
         if let allCount = event?.allTouches?.count, allCount > 1 {
-            // Multi-touch gesture (scroll / 2-finger right-click) -> cancel single-touch left drag
             if leftButtonDown {
                 connection?.sendMouseButton(button: 0, isDown: false)
                 leftButtonDown = false
             }
             activeTouch = nil
+            lastTouchPoint = nil
             return
         }
 
         guard let touch = touches.first else { return }
         activeTouch = touch
         let loc = touch.location(in: self)
+        lastTouchPoint = loc
+
+        if fpsMode {
+            // In touchscreen FPS mode, dragging rotates camera relatively without firing unwanted clicks
+            return
+        }
+
         if let (nx, ny) = normalizedCoords(for: loc) {
             connection?.sendMouseMove(normX: nx, normY: ny)
             connection?.sendMouseButton(button: 0, isDown: true)
@@ -203,6 +293,19 @@ final class RemoteInputUIView: UIView, UIKeyInput {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard inputEnabled, let touch = activeTouch, touches.contains(touch) else { return }
         let loc = touch.location(in: self)
+
+        if fpsMode {
+            if let prev = lastTouchPoint {
+                let dx = Int16(clamping: Int(((loc.x - prev.x) * 2.0).rounded()))
+                let dy = Int16(clamping: Int(((loc.y - prev.y) * 2.0).rounded()))
+                if dx != 0 || dy != 0 {
+                    connection?.sendMouseRelative(dx: dx, dy: dy)
+                }
+            }
+            lastTouchPoint = loc
+            return
+        }
+
         if let (nx, ny) = normalizedCoords(for: loc) {
             connection?.sendMouseMove(normX: nx, normY: ny)
         }
@@ -215,6 +318,7 @@ final class RemoteInputUIView: UIView, UIKeyInput {
             leftButtonDown = false
         }
         activeTouch = nil
+        lastTouchPoint = nil
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -223,6 +327,7 @@ final class RemoteInputUIView: UIView, UIKeyInput {
             leftButtonDown = false
         }
         activeTouch = nil
+        lastTouchPoint = nil
     }
 
     // MARK: - GCKeyCode -> Windows Virtual-Key Mapping
@@ -323,30 +428,56 @@ final class RemoteInputUIView: UIView, UIKeyInput {
     }
 }
 
-struct RemoteInputOverlay: UIViewRepresentable {
+/// Hosts RemoteInputUIView so we can toggle iPadOS hardware mouse Pointer Lock (`prefersPointerLocked`) in FPS mode.
+final class RemoteInputViewController: UIViewController {
+    let inputViewControl = RemoteInputUIView()
+    var pointerLocked = false {
+        didSet {
+            if pointerLocked != oldValue {
+                setNeedsUpdateOfPrefersPointerLocked()
+            }
+        }
+    }
+
+    override var prefersPointerLocked: Bool {
+        pointerLocked
+    }
+
+    override func loadView() {
+        view = inputViewControl
+    }
+}
+
+struct RemoteInputOverlay: UIViewControllerRepresentable {
     let connection: MirrorConnection
     let videoWidth: Int
     let videoHeight: Int
     let fillScreen: Bool
     let inputEnabled: Bool
+    let fpsMode: Bool
     @Binding var showSoftwareKeyboard: Bool
 
-    func makeUIView(context: Context) -> RemoteInputUIView {
-        let view = RemoteInputUIView()
-        view.connection = connection
-        view.videoWidth = videoWidth
-        view.videoHeight = videoHeight
-        view.fillScreen = fillScreen
-        view.inputEnabled = inputEnabled
-        return view
+    func makeUIViewController(context: Context) -> RemoteInputViewController {
+        let vc = RemoteInputViewController()
+        vc.inputViewControl.connection = connection
+        vc.inputViewControl.videoWidth = videoWidth
+        vc.inputViewControl.videoHeight = videoHeight
+        vc.inputViewControl.fillScreen = fillScreen
+        vc.inputViewControl.inputEnabled = inputEnabled
+        vc.inputViewControl.fpsMode = fpsMode
+        vc.pointerLocked = fpsMode && inputEnabled
+        return vc
     }
 
-    func updateUIView(_ uiView: RemoteInputUIView, context: Context) {
+    func updateUIViewController(_ vc: RemoteInputViewController, context: Context) {
+        let uiView = vc.inputViewControl
         uiView.connection = connection
         uiView.videoWidth = videoWidth
         uiView.videoHeight = videoHeight
         uiView.fillScreen = fillScreen
         uiView.inputEnabled = inputEnabled
+        uiView.fpsMode = fpsMode
+        vc.pointerLocked = fpsMode && inputEnabled
 
         if showSoftwareKeyboard && !uiView.isFirstResponder {
             DispatchQueue.main.async {
