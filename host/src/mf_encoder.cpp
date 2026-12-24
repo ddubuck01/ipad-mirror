@@ -205,7 +205,7 @@ public:
                 } else if (met == MEError) {
                     state->streamError = true;
                 }
-                rearm = !state->streamError && (state->eventGen != nullptr);
+                rearm = !state->streamError && static_cast<bool>(state->eventGen);
                 state->cv.notify_all();
             }
         }
