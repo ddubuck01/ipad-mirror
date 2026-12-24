@@ -1,7 +1,10 @@
 #include "dxgi_capture.hpp"
 
 #include <d3d10.h>
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <vector>
 
 namespace mirror {
 
@@ -16,21 +19,96 @@ std::string WideToUtf8(const wchar_t* wstr) {
     return out;
 }
 
+BOOL CALLBACK CollectMonitorRectsProc(HMONITOR, HDC, LPRECT lprcMonitor, LPARAM dwData) {
+    if (lprcMonitor && dwData) {
+        auto* list = reinterpret_cast<std::vector<RECT>*>(dwData);
+        list->push_back(*lprcMonitor);
+    }
+    return TRUE;
+}
+
+void DrawCursorToDc(HDC memDc, const RECT& monitorRect, uint32_t nativeW, uint32_t nativeH,
+                    uint32_t outW, uint32_t outH) {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) {
+        return;
+    }
+
+    int curX = ci.ptScreenPos.x - monitorRect.left;
+    int curY = ci.ptScreenPos.y - monitorRect.top;
+    if (curX < -64 || curY < -64 || curX > static_cast<int>(nativeW) + 64 || curY > static_cast<int>(nativeH) + 64) {
+        return;
+    }
+
+    ICONINFO ii{};
+    if (GetIconInfo(ci.hCursor, &ii)) {
+        curX -= static_cast<int>(ii.xHotspot);
+        curY -= static_cast<int>(ii.yHotspot);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    }
+
+    int drawX = curX;
+    int drawY = curY;
+    int drawW = 0;
+    int drawH = 0;
+    if (nativeW > 0 && nativeH > 0 && (outW != nativeW || outH != nativeH)) {
+        drawX = static_cast<int>((static_cast<int64_t>(curX) * outW) / nativeW);
+        drawY = static_cast<int>((static_cast<int64_t>(curY) * outH) / nativeH);
+        drawW = std::max(8, static_cast<int>((32ULL * outW) / nativeW));
+        drawH = std::max(8, static_cast<int>((32ULL * outH) / nativeH));
+    }
+
+    DrawIconEx(memDc, drawX, drawY, ci.hCursor, drawW, drawH, 0, nullptr, DI_NORMAL);
+}
+
 } // namespace
 
 DxgiCapture::~DxgiCapture() {
     ReleaseDuplication();
+    ReleaseGdi();
 }
 
 void DxgiCapture::ReleaseDuplication() {
     duplication_.Reset();
 }
 
+void DxgiCapture::ReleaseGdi() {
+    if (gdiMemDc_) {
+        if (gdiOldObj_) {
+            SelectObject(gdiMemDc_, gdiOldObj_);
+            gdiOldObj_ = nullptr;
+        }
+        DeleteDC(gdiMemDc_);
+        gdiMemDc_ = nullptr;
+    }
+    if (gdiDib_) {
+        DeleteObject(gdiDib_);
+        gdiDib_ = nullptr;
+    }
+    gdiBits_ = nullptr;
+}
+
 bool DxgiCapture::Initialize(uint32_t outputIndex, uint32_t targetWidth, uint32_t targetHeight) {
+    ReleaseDuplication();
+    ReleaseGdi();
+    useGdiFallback_ = false;
+    hasFirstFrame_ = false;
+
     outputIndex_ = outputIndex;
     requestedWidth_ = targetWidth & ~1u;
     requestedHeight_ = targetHeight & ~1u;
 
+    if (InitializeDxgi()) {
+        return true;
+    }
+
+    std::fprintf(stderr, "[CAPTURE] DXGI Desktop Duplication unavailable; trying GDI screen capture fallback...\n");
+    return InitializeGdi();
+}
+
+bool DxgiCapture::InitializeDxgi() {
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
                                     reinterpret_cast<void**>(factory.ReleaseAndGetAddressOf()));
@@ -81,7 +159,7 @@ bool DxgiCapture::Initialize(uint32_t outputIndex, uint32_t targetWidth, uint32_
     }
 
     if (!found) {
-        std::fprintf(stderr, "[DXGI] Monitor index %u not found (detected %u outputs).\n",
+        std::fprintf(stderr, "[DXGI] Monitor index %u not found (detected %u hardware outputs).\n",
                      outputIndex_, globalOutputIdx);
         return false;
     }
@@ -125,12 +203,145 @@ bool DxgiCapture::Initialize(uint32_t outputIndex, uint32_t targetWidth, uint32_
         return false;
     }
 
+    isHardwareDevice_ = true;
+
     ComPtr<ID3D10Multithread> mt;
     if (SUCCEEDED(device_.As(&mt))) {
         mt->SetMultithreadProtected(TRUE);
     }
 
     return CreateDuplicationAndTexture();
+}
+
+bool DxgiCapture::InitializeGdi() {
+    ReleaseGdi();
+    adapter_.Reset();
+    output1_.Reset();
+    duplication_.Reset();
+    gpuTexture_.Reset();
+    device_.Reset();
+    context_.Reset();
+
+    std::vector<RECT> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, CollectMonitorRectsProc, reinterpret_cast<LPARAM>(&monitors));
+
+    if (outputIndex_ < monitors.size()) {
+        monitorRect_ = monitors[outputIndex_];
+    } else if (!monitors.empty()) {
+        monitorRect_ = monitors[0];
+    } else {
+        int sw = GetSystemMetrics(SM_CXSCREEN);
+        int sh = GetSystemMetrics(SM_CYSCREEN);
+        if (sw < 320 || sh < 240) {
+            sw = 1280;
+            sh = 720;
+        }
+        monitorRect_ = RECT{0, 0, sw, sh};
+    }
+
+    nativeWidth_ = static_cast<uint32_t>(std::max<LONG>(320, monitorRect_.right - monitorRect_.left)) & ~1u;
+    nativeHeight_ = static_cast<uint32_t>(std::max<LONG>(240, monitorRect_.bottom - monitorRect_.top)) & ~1u;
+
+    outWidth_ = (requestedWidth_ >= 320 && requestedHeight_ >= 240) ? requestedWidth_ : nativeWidth_;
+    outHeight_ = (requestedWidth_ >= 320 && requestedHeight_ >= 240) ? requestedHeight_ : nativeHeight_;
+
+    // Create a D3D11 device (prefer Hardware, fall back to WARP software device)
+    const D3D_FEATURE_LEVEL featureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0
+    };
+    D3D_FEATURE_LEVEL achieved = D3D_FEATURE_LEVEL_11_0;
+
+    HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        featureLevels, static_cast<UINT>(sizeof(featureLevels) / sizeof(featureLevels[0])),
+        D3D11_SDK_VERSION, device_.ReleaseAndGetAddressOf(), &achieved, context_.ReleaseAndGetAddressOf());
+    isHardwareDevice_ = SUCCEEDED(hr);
+
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            featureLevels, static_cast<UINT>(sizeof(featureLevels) / sizeof(featureLevels[0])),
+            D3D11_SDK_VERSION, device_.ReleaseAndGetAddressOf(), &achieved, context_.ReleaseAndGetAddressOf());
+        isHardwareDevice_ = SUCCEEDED(hr);
+    }
+
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            featureLevels, static_cast<UINT>(sizeof(featureLevels) / sizeof(featureLevels[0])),
+            D3D11_SDK_VERSION, device_.ReleaseAndGetAddressOf(), &achieved, context_.ReleaseAndGetAddressOf());
+        isHardwareDevice_ = false;
+    }
+
+    if (FAILED(hr) || !device_ || !context_) {
+        std::fprintf(stderr, "[GDI] Failed to create D3D11 device (Hardware & WARP): 0x%08lX\n",
+                     static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(device_.As(&mt))) {
+        mt->SetMultithreadProtected(TRUE);
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = outWidth_;
+    texDesc.Height = outHeight_;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    hr = device_->CreateTexture2D(&texDesc, nullptr, gpuTexture_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[GDI] CreateTexture2D (%ux%u) failed: 0x%08lX\n",
+                     outWidth_, outHeight_, static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    HDC screenDc = GetDC(nullptr);
+    gdiMemDc_ = CreateCompatibleDC(screenDc);
+    if (screenDc) {
+        ReleaseDC(nullptr, screenDc);
+    }
+    if (!gdiMemDc_) {
+        std::fprintf(stderr, "[GDI] CreateCompatibleDC failed.\n");
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(outWidth_);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(outHeight_); // Top-down BGRA32
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    gdiDib_ = CreateDIBSection(gdiMemDc_, &bmi, DIB_RGB_COLORS, &gdiBits_, nullptr, 0);
+    if (!gdiDib_ || !gdiBits_) {
+        std::fprintf(stderr, "[GDI] CreateDIBSection (%ux%u) failed.\n", outWidth_, outHeight_);
+        ReleaseGdi();
+        return false;
+    }
+
+    gdiOldObj_ = SelectObject(gdiMemDc_, gdiDib_);
+    SetStretchBltMode(gdiMemDc_, HALFTONE);
+    SetBrushOrgEx(gdiMemDc_, 0, 0, nullptr);
+
+    useGdiFallback_ = true;
+    adapterName_ = isHardwareDevice_ ? "GDI Screen Capture (D3D11 HW)" : "GDI Screen Capture (WARP)";
+
+    std::printf("[CAPTURE] GDI Fallback active (%ux%u -> %ux%u, %s)\n",
+                nativeWidth_, nativeHeight_, outWidth_, outHeight_, adapterName_.c_str());
+    return true;
 }
 
 bool DxgiCapture::InitializeVideoProcessor() {
@@ -255,11 +466,39 @@ bool DxgiCapture::CreateDuplicationAndTexture() {
 }
 
 bool DxgiCapture::ReinitializeDuplication() {
+    if (useGdiFallback_) {
+        return true;
+    }
     hasFirstFrame_ = false;
     return CreateDuplicationAndTexture();
 }
 
 CaptureResult DxgiCapture::AcquireFrame(uint32_t timeoutMs) {
+    if (useGdiFallback_) {
+        if (!gdiMemDc_ || !gdiBits_ || !gpuTexture_ || !context_) {
+            return CaptureResult::Error;
+        }
+
+        HDC screenDc = GetDC(nullptr);
+        if (screenDc) {
+            if (outWidth_ == nativeWidth_ && outHeight_ == nativeHeight_) {
+                BitBlt(gdiMemDc_, 0, 0, static_cast<int>(outWidth_), static_cast<int>(outHeight_),
+                       screenDc, monitorRect_.left, monitorRect_.top, SRCCOPY | CAPTUREBLT);
+            } else {
+                StretchBlt(gdiMemDc_, 0, 0, static_cast<int>(outWidth_), static_cast<int>(outHeight_),
+                           screenDc, monitorRect_.left, monitorRect_.top,
+                           static_cast<int>(nativeWidth_), static_cast<int>(nativeHeight_),
+                           SRCCOPY | CAPTUREBLT);
+            }
+            ReleaseDC(nullptr, screenDc);
+            DrawCursorToDc(gdiMemDc_, monitorRect_, nativeWidth_, nativeHeight_, outWidth_, outHeight_);
+        }
+
+        context_->UpdateSubresource(gpuTexture_.Get(), 0, nullptr, gdiBits_, outWidth_ * 4u, 0);
+        hasFirstFrame_ = true;
+        return CaptureResult::FrameAcquired;
+    }
+
     if (!duplication_) {
         return CaptureResult::AccessLost;
     }

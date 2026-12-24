@@ -51,22 +51,34 @@ Windows PC 화면을 **GPU VRAM 제로카피(Zero-Copy)** 파이프라인으로 
 
 ---
 
-## 1. Windows C++ 호스트 빌드 및 실행
+## 1. Windows C++ 호스트 빌드 및 실행 (`ipad_mirror_host.exe`)
 
-### CMake + Ninja (LLVM-MinGW 또는 MSVC 모두 지원)
+그래픽카드 종류에 관계없이 모든 Windows 10/11 PC(집 PC · 사무실 PC)에서 자동으로 최적의 파이프라인을 선택해 작동합니다.
+- **인코더 자동 전환 순서**: `NVIDIA NVENC (제로카피)` → `Intel QuickSync / AMD AMF (Media Foundation HW)` → `Windows 내장 H.264 소프트웨어 인코더`
+- **화면 캡처 자동 전환**: `DXGI Desktop Duplication` → (미지원 환경/RDP/도킹 스테이션 등) `GDI + 커서 캡처`
+- **단일 실행 파일**: 정적 CRT(`/MT`) 빌드로 별도 Visual C++ 런타임 설치 없이 바로 실행됩니다.
+
+### 다운로드 (GitHub Actions)
+GitHub 저장소 상단 **Actions → Build Windows Host → 최신 실행 → Artifacts (`iPadMirrorHost-exe`)** 에서 `ipad_mirror_host.exe`를 내려받아 바로 실행합니다.
+
+### 직접 빌드 (MSVC 또는 LLVM-MinGW)
 ```powershell
 cd host
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+cmake -S . -B build -A x64
+cmake --build build --config Release
+# 결과물: host\build\Release\ipad_mirror_host.exe
 ```
 
 ### 실행 예시
 ```powershell
-# 기본 실행 (0번 모니터, 60fps, 12Mbps, TCP 9876, UDP 검색 9877)
-.\build\ipad_mirror_host.exe
+# 기본 실행 (자동 인코더 선택, 0번 모니터, 60fps, 12Mbps, Tailscale + 로컬 TCP 9876)
+.\ipad_mirror_host.exe
 
-# 고화질 옵션 예시 (60fps, 20Mbps)
-.\build\ipad_mirror_host.exe --monitor 0 --fps 60 --bitrate 20 --port 9876
+# 사무실 PC 저사양/내장그래픽 권장 옵션 (1080p, 30fps, 8Mbps)
+.\ipad_mirror_host.exe --width 1920 --height 1080 --fps 30 --bitrate 8
+
+# 인코더 수동 지정 (auto | nvenc | mf-hw | mf-sw)
+.\ipad_mirror_host.exe --encoder auto
 ```
 
 ### Windows 방화벽 허용 (최초 1회, 관리자 PowerShell)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <cstdint>
@@ -23,9 +24,11 @@ public:
     DxgiCapture(const DxgiCapture&) = delete;
     DxgiCapture& operator=(const DxgiCapture&) = delete;
 
-    // Initializes D3D11 device on the adapter owning the requested output (monitor).
+    // Initializes DXGI Desktop Duplication on the adapter owning the requested output (monitor).
     // If targetWidth/targetHeight are non-zero and differ from native resolution,
     // performs 100% GPU VRAM zero-copy downscaling via ID3D11VideoProcessor.
+    // Automatically falls back to GDI BitBlt screen capture if DXGI Desktop Duplication is unavailable
+    // (e.g., RDP sessions, corporate docking/USB displays, older drivers, or headless VMs).
     bool Initialize(uint32_t outputIndex = 0, uint32_t targetWidth = 0, uint32_t targetHeight = 0);
 
     bool ReinitializeDuplication();
@@ -41,12 +44,17 @@ public:
     uint32_t GetNativeHeight() const { return nativeHeight_; }
     RECT GetMonitorRect() const { return monitorRect_; }
     bool HasFrame() const { return hasFirstFrame_; }
+    bool IsUsingGdiFallback() const { return useGdiFallback_; }
+    bool IsHardwareDevice() const { return isHardwareDevice_; }
     const std::string& GetAdapterName() const { return adapterName_; }
 
 private:
+    bool InitializeDxgi();
+    bool InitializeGdi();
     bool CreateDuplicationAndTexture();
     bool InitializeVideoProcessor();
     void ReleaseDuplication();
+    void ReleaseGdi();
 
     ComPtr<IDXGIAdapter1> adapter_;
     ComPtr<IDXGIOutput1> output1_;
@@ -61,6 +69,14 @@ private:
     ComPtr<ID3D11VideoProcessorEnumerator> vpEnum_;
     ComPtr<ID3D11VideoProcessor> videoProcessor_;
     ComPtr<ID3D11VideoProcessorOutputView> vpOutView_;
+
+    // Optional GDI fallback capture resources
+    bool useGdiFallback_ = false;
+    bool isHardwareDevice_ = true;
+    HDC gdiMemDc_ = nullptr;
+    HBITMAP gdiDib_ = nullptr;
+    HGDIOBJ gdiOldObj_ = nullptr;
+    void* gdiBits_ = nullptr;
 
     uint32_t outputIndex_ = 0;
     uint32_t requestedWidth_ = 0;

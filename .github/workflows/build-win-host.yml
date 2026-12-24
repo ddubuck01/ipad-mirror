@@ -1,0 +1,91 @@
+name: Build Windows Host
+
+on:
+  push:
+    branches: [ main, master, 'feat/**' ]
+    paths:
+      - 'host/**'
+      - '.github/workflows/build-win-host.yml'
+  pull_request:
+    paths:
+      - 'host/**'
+      - '.github/workflows/build-win-host.yml'
+  workflow_dispatch:
+
+jobs:
+  build-win-host:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC Release)
+        run: cmake -S host -B host/build -A x64
+
+      - name: Build ipad_mirror_host.exe
+        run: cmake --build host/build --config Release --parallel
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "host/build/Release/ipad_mirror_host.exe"
+          if (-not (Test-Path $exe)) {
+            throw "ipad_mirror_host.exe not found!"
+          }
+          Get-Item $exe | Format-Table Name, Length, LastWriteTime
+
+      - name: End-to-end non-NVIDIA fallback stream verification
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "host/build/Release/ipad_mirror_host.exe").Path
+          $outLog = "host_ci_stdout.log"
+          $errLog = "host_ci_stderr.log"
+
+          $proc = Start-Process -FilePath $exe `
+            -ArgumentList "--duration", "20", "--no-usb", "--no-audio", "--fps", "30", "--bitrate", "4" `
+            -RedirectStandardOutput $outLog `
+            -RedirectStandardError $errLog `
+            -PassThru -NoNewWindow
+
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 300
+              if ($proc.HasExited) {
+                throw "Host exited early with code $($proc.ExitCode)"
+              }
+              try {
+                $tcp = New-Object System.Net.Sockets.TcpClient
+                $tcp.Connect("127.0.0.1", 9876)
+                $tcp.Close()
+                $ready = $true
+                break
+              } catch {
+              }
+            }
+            if (-not $ready) {
+              throw "Timed out waiting for host TCP port 9876"
+            }
+
+            python tools/verify_stream.py 127.0.0.1 9876 15
+            if ($LASTEXITCODE -ne 0) {
+              throw "verify_stream.py failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "=== HOST STDOUT ==="
+            if (Test-Path $outLog) { Get-Content $outLog }
+            Write-Host "=== HOST STDERR ==="
+            if (Test-Path $errLog) { Get-Content $errLog }
+          }
+
+      - name: Upload ipad_mirror_host.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPadMirrorHost-exe
+          path: host/build/Release/ipad_mirror_host.exe
+          if-no-files-found: error
+          retention-days: 30

@@ -103,7 +103,8 @@ bool NvencEncoder::LoadNvencLibrary() {
     return true;
 }
 
-bool NvencEncoder::Initialize(ID3D11Device* d3dDevice, ID3D11Texture2D* gpuInputTexture, const NvencConfig& cfg) {
+bool NvencEncoder::Initialize(ID3D11Device* d3dDevice, ID3D11DeviceContext* /*d3dContext*/,
+                              ID3D11Texture2D* gpuInputTexture, const EncoderConfig& cfg) {
     Shutdown();
 
     if (!d3dDevice || !gpuInputTexture) {
@@ -239,13 +240,14 @@ bool NvencEncoder::Initialize(ID3D11Device* d3dDevice, ID3D11Texture2D* gpuInput
     return true;
 }
 
-bool NvencEncoder::Reinitialize(ID3D11Device* d3dDevice, ID3D11Texture2D* gpuInputTexture, const NvencConfig& cfg) {
-    return Initialize(d3dDevice, gpuInputTexture, cfg);
+bool NvencEncoder::Reinitialize(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
+                                ID3D11Texture2D* gpuInputTexture, const EncoderConfig& cfg) {
+    return Initialize(d3dDevice, d3dContext, gpuInputTexture, cfg);
 }
 
-bool NvencEncoder::Encode(bool forceIdr, uint64_t timestampUs, EncodedPacket& outPacket) {
+EncodeStatus NvencEncoder::Encode(bool forceIdr, uint64_t timestampUs, EncodedPacket& outPacket) {
     if (!encoder_ || !registeredResource_ || !bitstreamBuffer_) {
-        return false;
+        return EncodeStatus::Error;
     }
 
     // Map the registered GPU texture directly for this encode pass (no CPU transfer).
@@ -256,7 +258,7 @@ bool NvencEncoder::Encode(bool forceIdr, uint64_t timestampUs, EncodedPacket& ou
     NVENCSTATUS st = nvenc_.nvEncMapInputResource(encoder_, &mapRes);
     if (st != NV_ENC_SUCCESS) {
         std::fprintf(stderr, "[NVENC] nvEncMapInputResource failed: %s (%d)\n", NvencStatusToString(st), st);
-        return false;
+        return EncodeStatus::Error;
     }
 
     NV_ENC_PIC_PARAMS picParams{};
@@ -279,10 +281,10 @@ bool NvencEncoder::Encode(bool forceIdr, uint64_t timestampUs, EncodedPacket& ou
     if (st != NV_ENC_SUCCESS && st != NV_ENC_ERR_NEED_MORE_INPUT) {
         std::fprintf(stderr, "[NVENC] nvEncEncodePicture failed: %s (%d)\n", NvencStatusToString(st), st);
         nvenc_.nvEncUnmapInputResource(encoder_, mapRes.mappedResource);
-        return false;
+        return EncodeStatus::Error;
     }
 
-    bool ok = false;
+    EncodeStatus result = EncodeStatus::NeedMoreInput;
     if (st == NV_ENC_SUCCESS) {
         NV_ENC_LOCK_BITSTREAM lock{};
         lock.version = NV_ENC_LOCK_BITSTREAM_VER;
@@ -294,15 +296,16 @@ bool NvencEncoder::Encode(bool forceIdr, uint64_t timestampUs, EncodedPacket& ou
             outPacket.data.assign(src, src + lock.bitstreamSizeInBytes);
             outPacket.timestampUs = lock.outputTimeStamp;
             outPacket.isKeyframe = (lock.pictureType == NV_ENC_PIC_TYPE_IDR);
-            ok = !outPacket.data.empty();
+            result = !outPacket.data.empty() ? EncodeStatus::Encoded : EncodeStatus::NeedMoreInput;
             nvenc_.nvEncUnlockBitstream(encoder_, bitstreamBuffer_);
         } else {
             std::fprintf(stderr, "[NVENC] nvEncLockBitstream failed: %s (%d)\n", NvencStatusToString(lockSt), lockSt);
+            result = EncodeStatus::Error;
         }
     }
 
     nvenc_.nvEncUnmapInputResource(encoder_, mapRes.mappedResource);
-    return ok;
+    return result;
 }
 
 void NvencEncoder::Shutdown() {
