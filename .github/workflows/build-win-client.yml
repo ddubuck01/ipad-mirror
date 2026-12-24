@@ -1,0 +1,44 @@
+name: Build Windows Client
+
+on:
+  push:
+    branches: [ main, master, 'feat/**' ]
+    paths:
+      - 'win-client/**'
+      - '.github/workflows/build-win-client.yml'
+  pull_request:
+    paths:
+      - 'win-client/**'
+      - '.github/workflows/build-win-client.yml'
+  workflow_dispatch:
+
+jobs:
+  build-win-client:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC Release)
+        run: cmake -S win-client -B win-client/build -A x64
+
+      - name: Build WinMirrorClient.exe
+        run: cmake --build win-client/build --config Release --parallel
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "win-client/build/Release/WinMirrorClient.exe"
+          if (-not (Test-Path $exe)) {
+            throw "WinMirrorClient.exe not found!"
+          }
+          Get-Item $exe | Format-Table Name, Length, LastWriteTime
+
+      - name: Upload WinMirrorClient.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinMirrorClient-exe
+          path: win-client/build/Release/WinMirrorClient.exe
+          if-no-files-found: error
+          retention-days: 30

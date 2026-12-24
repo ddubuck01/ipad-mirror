@@ -4,42 +4,33 @@
 #include <cstdint>
 #include <vector>
 #include "nvEncodeAPI.h"
+#include "video_encoder.hpp"
 
 namespace mirror {
 
-struct NvencConfig {
-    uint32_t width = 1920;
-    uint32_t height = 1080;
-    uint32_t fps = 60;
-    uint32_t bitrateBps = 12'000'000; // 12 Mbps default
-    uint32_t gopLength = 120;         // 2 seconds @ 60fps
-};
-
-struct EncodedPacket {
-    std::vector<uint8_t> data;
-    uint64_t timestampUs = 0;
-    bool isKeyframe = false;
-};
-
-class NvencEncoder {
+class NvencEncoder final : public IVideoEncoder {
 public:
     NvencEncoder() = default;
-    ~NvencEncoder();
+    ~NvencEncoder() override;
 
     NvencEncoder(const NvencEncoder&) = delete;
     NvencEncoder& operator=(const NvencEncoder&) = delete;
 
     // Initializes NVENC on the same ID3D11Device and registers the GPU texture ONCE
     // for zero-copy VRAM -> NVENC hardware encoding.
-    bool Initialize(ID3D11Device* d3dDevice, ID3D11Texture2D* gpuInputTexture, const NvencConfig& cfg);
+    bool Initialize(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
+                    ID3D11Texture2D* gpuInputTexture, const EncoderConfig& cfg) override;
 
     // Re-registers the GPU texture if desktop resolution changes.
-    bool Reinitialize(ID3D11Device* d3dDevice, ID3D11Texture2D* gpuInputTexture, const NvencConfig& cfg);
+    bool Reinitialize(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dContext,
+                      ID3D11Texture2D* gpuInputTexture, const EncoderConfig& cfg) override;
 
     // Encodes the current GPU-resident texture directly without any CPU pixel copy.
-    bool Encode(bool forceIdr, uint64_t timestampUs, EncodedPacket& outPacket);
+    EncodeStatus Encode(bool forceIdr, uint64_t timestampUs, EncodedPacket& outPacket) override;
 
-    void Shutdown();
+    void Shutdown() override;
+
+    const char* GetName() const override { return "NVIDIA NVENC Zero-Copy"; }
 
 private:
     bool LoadNvencLibrary();
@@ -53,7 +44,7 @@ private:
 
     NV_ENC_INITIALIZE_PARAMS initParams_{};
     NV_ENC_CONFIG encodeConfig_{};
-    NvencConfig cfg_{};
+    EncoderConfig cfg_{};
     uint32_t frameIdx_ = 0;
 };
 
